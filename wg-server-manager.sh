@@ -26,7 +26,7 @@ set -Eeuo pipefail
 umask 077
 shopt -s nullglob
 
-readonly VERSION="1.5.0"
+readonly VERSION="1.5.1"
 readonly PROG=${0##*/}
 WG_DIR=${WG_DIR:-/etc/wireguard}
 IFACE=${WGM_IFACE:-wg0}
@@ -1091,9 +1091,18 @@ update_pubkey() {
   fi
 }
 update_latest_tag() {
-  local api json tag
+  local api json tag code
   api=${WGM_UPDATE_API:-https://api.github.com/repos/$UPDATE_REPO/releases/latest}
-  json=$(fetch_url "$api") || die "Nao consegui consultar a ultima release ($api)."
+  json=$(fetch_url "$api" 2>/dev/null) || {
+    # Descobre o motivo: 404 = ainda nao ha release; 403/429 = limite da API; 000 = sem rede.
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -- "$api" 2>/dev/null || true)
+    case $code in
+      404)     die "Nenhuma release publicada em $UPDATE_REPO ainda (ou o repositorio e privado)." ;;
+      403|429) die "O GitHub recusou a consulta (limite de requisicoes). Tente de novo em alguns minutos." ;;
+      000|'')  die "Sem acesso a api.github.com (rede, DNS ou firewall da VM)." ;;
+      *)       die "Nao consegui consultar a ultima release (HTTP $code): $api" ;;
+    esac
+  }
   tag=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$json" | head -n1)
   valid_tag "$tag" || die "Nenhuma release valida publicada em $UPDATE_REPO."
   echo "$tag"
@@ -1113,7 +1122,23 @@ update_status_show() {
   case $U_RESULT in
     ok)      ok   "Ultima atualizacao ($U_TIME): $U_FROM -> $U_TO. $U_MSG" ;;
     running) info "Atualizacao em andamento desde $U_TIME: $U_FROM -> $U_TO." ;;
-    *)       warn "Ultima atualizacao falhou ($U_TIME): $U_FROM -> $U_TO. $U_MSG" ;;
+    *)
+      if [[ -n $U_TO && $U_TO != - ]]; then
+        warn "Ultima atualizacao falhou ($U_TIME): $U_FROM -> $U_TO. $U_MSG"
+      else
+        warn "Ultima tentativa de atualizar falhou ($U_TIME): $U_MSG"
+      fi ;;
+  esac
+}
+update_state() {  # uma palavra, para o painel: nenhuma | ok | erro | andamento
+  local f="$WG_DIR/wgm-update.status"
+  [[ -f $f ]] || { echo nenhuma; return 0; }
+  U_RESULT=''
+  load_kv "$f" U
+  case $U_RESULT in
+    ok) echo ok ;;
+    running) echo andamento ;;
+    *) echo erro ;;
   esac
 }
 update_fail() {  # de para mensagem
@@ -1129,11 +1154,12 @@ update_rollback() {
 # confere SHA256 -> valida sintaxe -> backup -> troca atomica (mv) -> testa -> rollback se falhar.
 # A troca com mv cria um inode novo: o bash que esta rodando continua lendo o arquivo antigo.
 cmd_update() {
-  local mode=install tag='' new allow_down=0 key tmp base f comment v panel=0
+  local mode=install tag='' new allow_down=0 key tmp base f comment v panel=0 elog msg
   while (($#)); do
     case $1 in
       --check)           mode=check; shift ;;
       --status)          mode=status; shift ;;
+      --state)           mode=state; shift ;;
       --version)         tag=$(argv "$@"); shift 2 ;;
       --allow-downgrade) allow_down=1; shift ;;
       -y|--yes)          ASSUME_YES=1; shift ;;
@@ -1141,8 +1167,20 @@ cmd_update() {
     esac
   done
   if [[ $mode == status ]]; then update_status_show; return 0; fi
+  if [[ $mode == state ]]; then update_state; return 0; fi
   require_cmds curl
-  [[ -n $tag ]] || tag=$(update_latest_tag)
+  if [[ -z $tag ]]; then
+    elog=$(mktemp)
+    if ! tag=$(update_latest_tag 2>"$elog"); then
+      cat -- "$elog" >&2
+      msg=$(sed -n 's/^.*\[erro\][^ ]* //p' "$elog" | head -n1)
+      rm -f -- "$elog"
+      # So o "install" registra: a verificacao (--check) nao e uma tentativa de atualizar.
+      if [[ $mode == install ]]; then update_status_write erro "$VERSION" - "${msg:-Falha ao consultar a ultima release.}"; fi
+      exit 1
+    fi
+    rm -f -- "$elog"
+  fi
   valid_tag "$tag" || die "Versao invalida: '$tag' (use vX.Y.Z)."
   new=${tag#v}
   if [[ $mode == check ]]; then

@@ -2,6 +2,16 @@
 
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.5.1] - 2026-12-11
+
+### Corrigido
+- `update`: a mensagem de erro da consulta à release agora diz o motivo: "Nenhuma release publicada" (404), "O GitHub recusou a consulta" (403/429, limite da API) ou "Sem acesso a api.github.com" (rede, DNS, firewall). Antes era sempre "Nao consegui consultar a ultima release".
+- `update` (instalar): a tentativa que falha ao consultar a release passa a ser registrada em `update --status`, em vez de só aparecer como unit `failed` no systemd.
+- Painel 1.1.1, tela **Sistema**: o cartão "Serviço de atualização: inactive" confundia, porque a unit é oneshot e só roda durante a atualização. Foi trocado por "Atualização", com o estado em linguagem clara (nenhuma em andamento, em andamento, concluída, falhou, interrompida), igual ao do terminal.
+
+### Adicionado
+- `update --state`: imprime uma palavra (`nenhuma`, `ok`, `erro` ou `andamento`); usado pelo painel.
+
 ## [1.5.0] - 2026-12-11
 
 ### Adicionado

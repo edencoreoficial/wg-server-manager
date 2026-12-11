@@ -329,7 +329,7 @@ sudo wg-server-manager update             # pergunta, faz backup e instala
 sudo wg-server-manager update --status    # resultado da última atualização
 ```
 
-No painel: tela **Sistema**, botões "Verificar atualização" e "Atualizar agora".
+No painel: tela **Sistema**, botões "Verificar atualização" e "Atualizar agora". O cartão **Atualização** mostra o mesmo estado do `update --status`: "Nenhuma em andamento", "Em andamento", "Concluída", "Falhou na última tentativa" ou "Interrompida". O serviço `wgm-update` em si fica parado fora das atualizações (é normal, ele só roda enquanto atualiza), por isso a tela não exibe o estado dele.
 
 O que acontece, nesta ordem:
 
