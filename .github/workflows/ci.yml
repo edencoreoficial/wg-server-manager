@@ -130,3 +130,10 @@ jobs:
           U update --version v9.0.0 -y
           mkdir -p "$L/rel/v1.0.0"
           deve_falhar U update --version v1.0.0 -y
+          # estado em uma palavra (o painel usa): a verificacao que falha nao grava, a tentativa de instalar grava
+          test "$(sudo -E "$M" update --state)" = ok
+          deve_falhar sudo -E env WGM_UPDATE_API="file://$L/nao-existe.json" "$M" update --check
+          test "$(sudo -E "$M" update --state)" = ok
+          deve_falhar sudo -E env WGM_UPDATE_API="file://$L/nao-existe.json" "$M" update -y
+          test "$(sudo -E "$M" update --state)" = erro
+          sudo -E "$M" update --status 2>&1 | grep -q 'tentativa de atualizar falhou'

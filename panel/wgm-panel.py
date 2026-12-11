@@ -35,7 +35,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 CONF_PATH = os.environ.get("WGM_PANEL_CONF", "/etc/wgm-panel/panel.conf")
 DEFAULTS = {
     "manager": "/usr/local/sbin/wg-server-manager",
@@ -895,6 +895,20 @@ class Handler(BaseHTTPRequestHandler):
         _, bk_out, _ = run_mgr(iface, "backup", "list")
         upd_unit = systemctl_value("wgm-update.service", "ActiveState")
         running = upd_unit in ("activating", "active")
+        # Mesmo dado do terminal (wg-server-manager update --state). O estado da unit systemd
+        # sozinho confunde: ela e oneshot, so roda durante a atualizacao e o normal e "inactive".
+        _, st_out, _ = run_mgr(iface, "update", "--state")
+        words = st_out.split()
+        token = words[-1] if words and words[-1] in ("nenhuma", "ok", "erro", "andamento") else "nenhuma"
+        if running or token == "andamento":
+            upd_label, upd_note = ("Em andamento", "Recarregue a página em instantes.") if running else (
+                "Interrompida", "Uma atualização começou e não terminou. Veja: journalctl -u wgm-update")
+        elif token == "erro":
+            upd_label, upd_note = "Falhou na última tentativa", "Nada foi trocado. Detalhes abaixo."
+        elif token == "ok":
+            upd_label, upd_note = "Concluída", "Detalhes abaixo."
+        else:
+            upd_label, upd_note = "Nenhuma em andamento", "Nenhuma atualização feita por este host ainda."
         status_html = "".join(f'<div class="flash {c}">{esc(t)}</div>' for c, t in parse_msgs(st_out))
         backups = [ln for ln in bk_out.splitlines() if ln and not ln.startswith("[")]
         bk_html = ('<pre class="mono">{}</pre>'.format(esc("\n".join(backups))) if backups
@@ -906,7 +920,8 @@ class Handler(BaseHTTPRequestHandler):
         body = (
             '<h1>Sistema</h1><div class="cards">'
             '<div class="card"><div class="k">Painel</div><div class="v mono">{pv}</div></div>'
-            '<div class="card"><div class="k">Serviço de atualização</div><div class="v mono">{unit}</div></div></div>'
+            '<div class="card"><div class="k">Atualização</div><div class="v">{ulabel}</div>'
+            '<div class="help">{unote}</div></div></div>'
             '<h2>Atualização</h2><div class="box">{status}'
             '<p>Só instala release publicada (tag vX.Y.Z) com SHA256SUMS assinado pela chave de release. '
             'Antes de trocar qualquer arquivo, faz backup completo. Se a versão nova falhar no teste, volta a anterior.</p>'
@@ -916,7 +931,7 @@ class Handler(BaseHTTPRequestHandler):
             '<p>Estado e configs de todas as interfaces, o script, o painel e a config do painel. '
             'Fica em /etc/wireguard/wgm-backups/ (pasta 700) e contém chaves privadas: copie por SSH (scp) e guarde cifrado.</p>'
             '{bk}<form method="post" action="{bkp}">{csrf}<div class="actions"><button class="btn">Fazer backup agora</button></div></form></div>'
-        ).format(pv=esc(VERSION), unit=esc(upd_unit or "não instalado"), status=status_html,
+        ).format(pv=esc(VERSION), ulabel=esc(upd_label), unote=esc(upd_note), status=status_html,
                  chk=esc(u("/system/check")), upd=esc(u("/system/update")), bkp=esc(u("/system/backup")),
                  csrf=self.csrf_input(), btn=upd_btn, bk=bk_html)
         self.send_html(self.page("Sistema", body, iface))
