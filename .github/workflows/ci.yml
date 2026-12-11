@@ -22,6 +22,8 @@ jobs:
 
       - name: Painel compila
         run: python3 -m py_compile panel/wgm-panel.py
+      - name: Painel, tela Sistema
+        run: python3 tests/test_painel_sistema.py
 
       - name: Sem travessao no texto
         run: |
