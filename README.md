@@ -1,50 +1,137 @@
 # wg-server-manager
 
-Gerador de servidor e peers WireGuard para Debian e demais distros Linux com systemd. Cria o servidor, gera os peers com IP automático, define o allowed address dos dois lados, aplica sem derrubar o túnel e exporta a config do peer em texto, QR code ou script MikroTik RouterOS v7.
+Gerador de servidor e peers WireGuard para Linux com systemd. Um único script Bash cria o servidor, gera cada peer com IP livre, cuida do allowed address dos dois lados, aplica mudanças sem derrubar quem está conectado e exporta a config do peer em `.conf`, QR code ou script MikroTik RouterOS v7.
 
-Testado em Debian (bash 5, wireguard-tools, nftables). Suporta também Ubuntu, RHEL, Rocky, Alma, Fedora, Arch e openSUSE. Somente IPv4 nesta versão.
+- Testado em Debian (bash 5, wireguard-tools, nftables).
+- Suporta também Ubuntu, RHEL, Rocky, Alma, Fedora, Arch e openSUSE.
+- Somente IPv4 nesta versão.
+- Versão atual: **1.3.2** (veja o [CHANGELOG](CHANGELOG.md)).
 
-## Painel web
+## Sumário
 
-Para operar sem terminal, use o painel em `panel/` (sob demanda, ~25 MB só enquanto aberto). Instalação e acesso em `panel/README.md`.
+- [Requisitos](#requisitos)
+- [Instalação](#instalação)
+- [Uso rápido](#uso-rápido)
+- [Portas](#portas)
+- [Allowed address: os dois lados](#allowed-address-os-dois-lados)
+- [Várias interfaces](#várias-interfaces)
+- [Referência de comandos](#referência-de-comandos)
+- [Firewall](#firewall)
+- [Arquivos, backup e restauração](#arquivos-backup-e-restauração)
+- [Painel web](#painel-web)
+- [Segurança por design](#segurança-por-design)
+- [Testes antes de produção](#testes-antes-de-produção)
+- [Solução de problemas](#solução-de-problemas)
+- [Limitações](#limitações)
+
+## Requisitos
+
+| Item | Detalhe |
+|---|---|
+| Sistema | Linux com systemd (sem systemd funciona, mas o boot fica por sua conta) |
+| Kernel | 5.6 ou superior já traz o módulo `wireguard` |
+| Pacotes | `wireguard-tools`, `nftables`, `iproute2` (inclui `ip` e `ss`), `util-linux` (inclui `flock`) |
+| Opcional | `qrencode`, para exportar QR code |
+| Privilégio | root em todos os comandos, exceto `help` e `version` |
+| Rede | Uma porta UDP alcançável da internet (veja [Portas](#portas)) |
 
 ## Instalação
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/edencoreoficial/wg-server-manager/main/wg-server-manager.sh
-install -m 750 wg-server-manager.sh /usr/local/sbin/wg-server-manager
-wg-server-manager install        # wireguard-tools, nftables, iproute2, qrencode
+sudo install -m 750 wg-server-manager.sh /usr/local/sbin/wg-server-manager
+sudo wg-server-manager install      # instala as dependências conforme a distro
+wg-server-manager version
 ```
+
+O `install -m 750` deixa o script executável só para root e para o grupo dono do arquivo. Para atualizar, repita as duas primeiras linhas: o estado em `/etc/wireguard/wgm/` continua válido.
 
 ## Uso rápido
 
-Sem argumentos abre o menu:
+Sem argumentos, abre o menu interativo:
 
 ```bash
 sudo wg-server-manager
 ```
 
-Ou por comando (bom para automação):
+Por comando (bom para automação e Ansible):
 
 ```bash
-# 1. Servidor: rede do túnel, endpoint público e redes atrás do servidor
-wg-server-manager init -a 10.99.0.1/24 -e vpn.exemplo.com.br -l 172.16.10.0/24
+# 1. Servidor: rede do túnel, porta UDP, endpoint público e rede atrás do servidor
+sudo wg-server-manager init -a 10.99.0.1/24 -p 51820 -e vpn.exemplo.com.br -l 172.16.10.0/24
 
 # 2. Filial com MikroTik e LAN atrás (site-to-site)
-wg-server-manager peer add FILIAL-SC -t site -L 10.30.0.0/24
-wg-server-manager peer show FILIAL-SC --mikrotik
+sudo wg-server-manager peer add FILIAL-SC -t site -L 10.30.0.0/24
+sudo wg-server-manager peer show FILIAL-SC --mikrotik
 
 # 3. Notebook que só acessa a rede da empresa
-wg-server-manager peer add NOTE-DANIEL
-wg-server-manager peer show NOTE-DANIEL --qr
+sudo wg-server-manager peer add NOTE-DANIEL
+sudo wg-server-manager peer show NOTE-DANIEL --qr
 
-# 4. Depois de entregar a config, tire a chave privada do servidor
-wg-server-manager peer wipe-key NOTE-DANIEL
+# 4. Depois de entregar a config, apague a chave privada do servidor
+sudo wg-server-manager peer wipe-key NOTE-DANIEL
+
+# 5. Confira serviço, peers e firewall do host
+sudo wg-server-manager status
 ```
+
+Se `-e` for omitido, o script usa o IP de saída do host e avisa. Atrás de NAT esse IP é privado: troque pelo IP público ou DDNS com `server set -e`.
+
+## Portas
+
+O script não abre nenhuma porta TCP. Cada interface WireGuard escuta em **uma porta UDP**, e o painel web opcional usa uma porta TCP só em loopback.
+
+| Porta | Protocolo | Quem escuta | Exposição | Onde define |
+|---|---|---|---|---|
+| `51820` (padrão) | UDP | Kernel (WireGuard), uma porta por interface | Internet: precisa estar liberada | `init -p` |
+| `8751` | TCP | systemd, socket do painel em `127.0.0.1` | Nenhuma por padrão | `ListenStream` em `panel/wgm-panel.socket` |
+| A do seu SSH | TCP | `sshd` já existente | Já existente | Usada só no acesso ao painel por túnel SSH |
+| `443` | TCP | nginx já existente | Já existente | Só na opção de publicar o painel pelo nginx |
+
+O peer não precisa de porta aberta: ele sai por uma porta efêmera e o servidor responde pelo mesmo caminho. Por isso um peer `site` atrás de CGNAT funciona, desde que tenha `PersistentKeepalive` (o padrão é 25 s) para manter o mapeamento NAT aberto.
+
+### Como a porta é validada
+
+| Regra | Resultado |
+|---|---|
+| Só dígitos, de 1 a 65535 | `-p 0`, `-p 65536` e `-p abc` são recusados |
+| Zero à esquerda | `-p 01820` é gravado como `1820` |
+| Porta de outra interface do script | Recusada, com o nome da interface que já usa |
+| Porta já ocupada no host (outro WireGuard, OpenVPN, DNS, qualquer socket UDP) | Recusada, com o comando `ss` para ver quem usa |
+| `-e host:porta` com porta diferente de `-p` | Aceito com aviso: só funciona se a borda redireciona a porta pública para a de escuta |
+| Mudar a porta depois do `init` | Não suportado nesta versão (veja [Limitações](#limitações)) |
+
+Exemplo de redirecionamento na borda: o provedor só deixa passar `443/udp`, o roteador de borda faz DNAT de `443/udp` para `51820/udp` no servidor:
+
+```bash
+sudo wg-server-manager init -a 10.99.0.1/24 -p 51820 -e vpn.exemplo.com.br:443
+# [!] Endpoint usa a porta 443/udp e o servidor escuta em 51820/udp. ...
+```
+
+Os peers recebem `Endpoint = vpn.exemplo.com.br:443` e o servidor continua escutando em `51820`.
+
+### Escolha da porta
+
+- Use porta alta (acima de 1024) e diferente de serviços UDP conhecidos do host: `53` (DNS), `123` (NTP), `443` (HTTP/3 do nginx), `500` e `4500` (IPsec), `1194` (OpenVPN).
+- O WireGuard não responde a pacote sem chave válida, então a porta não aparece em varredura comum. Porta não padrão reduz ruído de scanner, mas a proteção real é a chave.
+- Em várias interfaces, reserve uma faixa (ex.: `51820` a `51829`) e documente qual túnel usa cada porta.
+
+### Como conferir a porta
+
+```bash
+# No servidor: o socket aparece sem processo, porque quem escuta é o kernel
+ss -Hlun 'sport = :51820'
+wg show wg0 listen-port
+
+# No servidor, enquanto o peer tenta conectar: os pacotes estão chegando?
+tcpdump -ni any udp port 51820
+```
+
+Teste com `nc` ou `nmap` de fora não serve: sem chave válida o WireGuard não responde, e a porta parece fechada mesmo liberada. O teste real é o handshake de um peer (`wg-server-manager peer list`).
 
 ## Allowed address: os dois lados
 
-O WireGuard usa AllowedIPs como tabela de roteamento e como filtro de origem. O script separa os dois lados:
+O WireGuard usa `AllowedIPs` como tabela de roteamento e como filtro de origem ao mesmo tempo. Pense numa portaria: a lista diz quem pode entrar por aquele portão e para onde mandar a correspondência daquele endereço. O script separa os dois lados:
 
 | Opção | Onde vale | Significa | Exemplo |
 |---|---|---|---|
@@ -54,43 +141,108 @@ O WireGuard usa AllowedIPs como tabela de roteamento e como filtro de origem. O 
 O IP do peer no túnel (`/32`) entra sozinho no lado do servidor. Para alterar depois, sem derrubar ninguém:
 
 ```bash
-wg-server-manager peer allowed FILIAL-SC -L 10.30.0.0/24,10.31.0.0/24
-wg-server-manager peer allowed NOTE-DANIEL -A full
-wg-server-manager peer allowed FILIAL-SC -L none      # remove as LANs
+sudo wg-server-manager peer allowed FILIAL-SC -L 10.30.0.0/24,10.31.0.0/24
+sudo wg-server-manager peer allowed NOTE-DANIEL -A full
+sudo wg-server-manager peer allowed FILIAL-SC -L none      # remove as LANs
 ```
 
-Se mudar `-A` ou `-I`, reexporte a config do peer com `peer show`.
+Mudou `-A` ou `-I`? Reexporte a config do peer com `peer show`, porque esses valores ficam no arquivo do peer.
 
-## Comandos
+## Várias interfaces
+
+Uma interface por tipo de túnel, cada uma com rede e porta próprias. Use `-i` antes do comando:
+
+```bash
+sudo wg-server-manager -i wg-vpn   init -a 10.255.200.1/24 -p 51820 -e vpn.exemplo.com.br
+sudo wg-server-manager -i wg-infra init -a 10.255.201.1/24 -p 51821 -e vpn.exemplo.com.br
+sudo wg-server-manager -i wg-infra peer add CLIENTE-FW -t site -L 10.30.0.0/24
+```
+
+O script recusa porta UDP repetida entre interfaces e qualquer sobreposição entre redes de túnel e LANs de peers de interfaces diferentes, porque as rotas do host colidiriam. A mesma rede atrás do servidor pode aparecer em mais de um túnel. Sem `-i`, vale `wg0` (ou a variável `WGM_IFACE`).
+
+## Referência de comandos
 
 | Comando | Faz |
 |---|---|
-| `install` | Instala dependências conforme a distro |
+| `install` | Instala as dependências conforme a distro |
 | `init [-a] [-p] [-e] [-d] [-l] [-n] [--no-isolate] [-m] [-k]` | Cria o servidor, sobe `wg-quick@<iface>` e habilita no boot |
-| `peer add NOME [-t client\|site] [-I ip] [-L redes] [-A auto\|full\|redes] [--pubkey CHAVE] [--no-psk]` | Cria peer com chaves, PSK e IP livre |
+| `peer add NOME [-t client\|site] [-I ip] [-L redes] [-A auto\|full\|redes] [-k s] [--pubkey CHAVE] [--no-psk]` | Cria peer com chaves, PSK e IP livre |
 | `peer allowed NOME [-I] [-L] [-A]` | Altera IP e allowed address |
 | `peer show NOME [--qr \| --mikrotik \| -o arquivo]` | Exporta a config do peer |
 | `peer list` | Peers com LANs, último handshake e tráfego |
-| `peer wipe-key NOME` | Apaga a chave privada do peer no servidor |
+| `peer wipe-key NOME` | Apaga (shred) a chave privada do peer no servidor |
 | `peer del NOME [-y]` | Remove peer, chaves e rotas |
-| `server set [-e] [-d] [-l] [-n] [--isolate yes\|no] [-k]` | Altera endpoint, DNS, redes, NAT, isolamento |
+| `server set [-e] [-d] [-l] [-n] [--isolate yes\|no] [-k]` | Altera endpoint, DNS, redes, NAT, isolamento e keepalive |
 | `apply` | Regera e reaplica tudo a partir do estado |
 | `status` | Resumo, `wg show` e checagem do firewall do host |
 | `json` | Estado em JSON (sem chaves privadas), usado pelo painel web |
+| `version` | Versão do script |
 
-Várias interfaces, uma por tipo de túnel, cada uma com rede e porta próprias:
+Opções do `init`:
+
+| Opção | Significa | Padrão |
+|---|---|---|
+| `-a` | IP/máscara do servidor no túnel | `10.99.0.1/24` |
+| `-p` | Porta UDP de escuta | `51820` |
+| `-e` | Endpoint público: IP ou DDNS, com `:porta` opcional | IP de saída do host |
+| `-d` | DNS entregue aos peers `client` | nenhum |
+| `-l` | Redes atrás do servidor, separadas por vírgula | nenhuma |
+| `-n` | Interface de saída para NAT de internet | `none` |
+| `--no-isolate` | Permite peer falar com peer | isolamento ligado |
+| `-m` | MTU (1280 a 1500) | `1420` |
+| `-k` | Keepalive padrão dos peers, em segundos | `25` |
+
+## Firewall
+
+O script cria só a tabela `inet wgm_<iface>`, carregada no `PostUp` e removida no `PostDown` da interface, com:
+
+- descarte de pacote `invalid` vindo do túnel;
+- isolamento entre peers (padrão ligado; desligue com `--isolate no` se filiais precisarem se falar pelo hub);
+- masquerade de saída só se você definir `-n <iface>`.
+
+Ele **não altera o firewall do host**. No `init` e no `status` confere se a porta UDP e o forward da interface já estão liberados e só avisa o que falta, com o comando pronto. O forward só é cobrado quando há rede para rotear: redes atrás do servidor, LAN de peer, NAT ou isolamento desligado. Quando está tudo certo, aparece `[ok] Firewall do host: ...`.
+
+Comandos equivalentes para `wg0` na porta `51820`:
+
+**ufw**
 
 ```bash
-wg-server-manager -i wg-vpn   init -a 10.255.200.1/24 -p 51820 -e vpn.exemplo.com.br
-wg-server-manager -i wg-infra init -a 10.255.201.1/24 -p 51821 -e vpn.exemplo.com.br
-wg-server-manager -i wg-msp   peer add CLIENTE-FW -t site -L 10.30.0.0/24
+ufw allow 51820/udp
+ufw route allow in on wg0
 ```
 
-O script recusa porta UDP repetida entre interfaces e qualquer sobreposição entre redes de túnel e LANs de peers de interfaces diferentes, porque as rotas do host colidiriam. A mesma rede atrás do servidor pode aparecer em mais de um túnel. No painel, a interface é escolhida na lista do topo.
+**firewalld**
 
-Opções do `init`: `-a` IP/máscara do servidor no túnel (padrão `10.99.0.1/24`), `-p` porta UDP (51820), `-e` endpoint público IP ou DDNS, `-d` DNS para peers `client`, `-l` redes atrás do servidor, `-n` interface para NAT de internet (padrão `none`), `--no-isolate` permite peer falar com peer, `-m` MTU (1420), `-k` keepalive padrão (25 s).
+```bash
+firewall-cmd --permanent --add-port=51820/udp
+firewall-cmd --permanent --zone=trusted --add-interface=wg0
+firewall-cmd --reload
+```
 
-## Onde ficam os arquivos
+**nftables nativo** (troque `inet filter input` e `forward` pelos nomes reais da sua tabela, que o `status` mostra):
+
+```bash
+nft add rule inet filter input udp dport 51820 accept
+nft add rule inet filter forward iifname "wg0" accept
+nft add rule inet filter forward oifname "wg0" ct state established,related accept
+```
+
+**iptables com `FORWARD DROP`** (típico com Docker, sem ufw):
+
+```bash
+iptables -I DOCKER-USER -i wg0 -j ACCEPT
+iptables -I DOCKER-USER -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+```
+
+Cuidados:
+
+- Com nftables nativo, grave as regras também no arquivo que carrega a tabela (ex.: `/etc/nftables.conf`). Se a chain termina com `drop` explícito, as regras novas precisam ficar antes dele.
+- Em host com Docker ou ufw, esse arquivo não pode ter `flush ruleset`, e o serviço `nftables` não deve ser parado com `systemctl stop`: os dois apagam as regras do Docker e do ufw.
+- Se a `DOCKER-USER` já tem regras próprias, o script não sugere `ACCEPT` geral, que passaria por cima delas. Inclua nela só o que deve passar entre o túnel e os containers.
+- Libere também a porta UDP no firewall do provedor (security group, painel da VPS) e encaminhe no roteador de borda, se houver.
+- Peers acessando serviços do próprio servidor pelo túnel (ping no IP do túnel, SSH, agentes de monitoramento) precisam de regra de entrada na interface, por porta, quando o input do host é `drop`.
+
+## Arquivos, backup e restauração
 
 ```
 /etc/wireguard/
@@ -104,69 +256,128 @@ Opções do `init`: `-a` IP/máscara do servidor no túnel (padrão `10.99.0.1/2
         ├── peer.env           tipo, IP, LANs, allowed do peer
         ├── public.key, psk
         └── private.key        só se gerada aqui; some com wipe-key
+/etc/sysctl.d/99-wgm.conf      liga net.ipv4.ip_forward
 ```
 
-Backup: copie `/etc/wireguard/` inteiro. Restaurar em outro servidor é copiar a pasta e rodar `wg-server-manager apply`.
+O `wg0.conf` é sempre regerado a partir do estado em `wgm/`. Edição manual é sobrescrita no próximo `peer add`, `server set` ou `apply`.
 
-## Firewall
+**Backup:** a pasta contém chaves privadas. Guarde cifrado e com acesso restrito.
 
-O script cria só a tabela `inet wgm_<iface>` (subida e removida com a interface) com:
+```bash
+sudo tar -C /etc -czf wireguard-$(date +%F).tar.gz wireguard
+```
 
-- descarte de pacote `invalid` vindo do túnel;
-- isolamento entre peers (padrão ligado; desligue com `--isolate no` se filiais precisarem se falar pelo hub);
-- masquerade de saída só se você definir `-n <iface>`.
+**Restauração em outro servidor:** instale o script e as dependências, extraia a pasta e regere:
 
-Ele **não** mexe no firewall do host. No `init` e no `status` ele confere se a porta UDP do túnel e o forward do `wg0` já estão liberados e só avisa o que falta, com o comando pronto:
+```bash
+sudo tar -C /etc -xzf wireguard-AAAA-MM-DD.tar.gz
+sudo wg-server-manager apply
+sudo systemctl enable --now wg-quick@wg0
+```
 
-| Firewall do host | Comando sugerido |
-|---|---|
-| ufw | `ufw allow <porta>/udp` e `ufw route allow in on wg0` |
-| firewalld | `firewall-cmd` com a porta e a interface na zona `trusted` |
-| iptables com `FORWARD DROP` (Docker, sem ufw) | regras na `DOCKER-USER` (ou `FORWARD`) |
-| nftables nativo | `nft add rule <família> <tabela> <chain> ...` com os nomes reais da sua tabela |
+Se o IP público mudou, ajuste com `server set -e` e reexporte as configs dos peers.
 
-O forward só é cobrado quando há rede para rotear: redes atrás do servidor, LAN de peer, NAT ou isolamento desligado. Tabelas que o `iptables-nft` cria para o ufw e o Docker não são confundidas com nftables nativo. Quando está tudo liberado, aparece `[ok] Firewall do host: ...`.
+**Remoção de uma interface:** faça o backup antes, porque não tem volta.
 
-Com nftables nativo, grave as regras também no arquivo que carrega a tabela (por exemplo `/etc/nftables.conf`). Em host com Docker ou ufw, esse arquivo não pode ter `flush ruleset`, e o serviço `nftables` não deve ser parado com `systemctl stop`, porque os dois apagam as regras do Docker e do ufw.
+```bash
+sudo systemctl disable --now wg-quick@wg0     # derruba a interface e remove a tabela wgm_wg0
+sudo rm -r /etc/wireguard/wg0.conf /etc/wireguard/wgm/wg0
+```
 
-Libere também a porta UDP no firewall do provedor e encaminhe no roteador de borda, se houver.
+Apague `/etc/sysctl.d/99-wgm.conf` só se nenhuma outra interface ou serviço do host depende de `ip_forward`.
+
+## Painel web
+
+Para operar sem terminal, use o painel em [`panel/`](panel/README.md): criar servidor e peers, alterar allowed address, baixar `.conf`, QR code ou script MikroTik e ver quem está online.
+
+![Painel](docs/img/painel.png)
+
+Sobe sob demanda pelo systemd (cerca de 25 MB só enquanto aberto), escuta em `127.0.0.1:8751` e é acessado por túnel SSH ou pelo nginx com allowlist. Toda alteração passa pelo próprio script, com as mesmas validações, backups e lock.
 
 ## Segurança por design
 
-- Arquivos 600 e pastas 700; estado lido sem `source`.
-- Config nova validada com `wg-quick strip` antes de substituir a atual.
-- AllowedIPs sobrepostos são recusados, e `0.0.0.0/0` é bloqueado no lado do servidor.
-- PresharedKey por peer.
+- Arquivos 600 e pastas 700 (`umask 077`); estado lido por parser com lista de chaves permitidas, nunca com `source`.
+- Config nova validada com `wg-quick strip` antes de substituir a atual, com troca atômica e backup.
+- Peers entram com `wg syncconf`: quem já está conectado não cai.
+- AllowedIPs sobrepostos são recusados (no WireGuard o último peer assume a rede em silêncio), e `0.0.0.0/0` é bloqueado no lado do servidor.
+- PresharedKey por peer: camada simétrica extra.
 - `--pubkey`: o peer gera a própria chave e a privada nunca passa pelo servidor. Use em celular, notebook de terceiro e roteador de cliente.
-- NAT de saída desligado: a VPN não vira saída de internet sem decisão explícita.
+- `peer wipe-key` apaga com `shred` a chave privada depois da entrega.
+- NAT de saída desligado e isolamento entre peers ligado por padrão: a VPN não vira saída de internet nem ponte entre clientes sem decisão explícita.
+- Porta validada contra outras interfaces e contra qualquer socket UDP já aberto no host.
 - `flock` impede duas alterações simultâneas na mesma interface.
+- Firewall do host nunca é alterado; nada de `flush ruleset`.
 
-## Testes obrigatórios antes de produção
+Vulnerabilidade? Siga o [SECURITY.md](SECURITY.md), não abra issue pública.
+
+## Testes antes de produção
 
 | Teste | Comando | Esperado |
 |---|---|---|
 | Serviço | `systemctl is-active wg-quick@wg0` | `active` |
+| Porta | `ss -Hlun 'sport = :51820'` | uma linha com o socket |
+| Porta repetida | `wg-server-manager -i wgtest init -a 10.98.0.1/24 -p 51820` | recusado com o nome da interface |
+| Porta chegando | `tcpdump -ni any udp port 51820` enquanto o peer conecta | pacotes de entrada e saída |
 | Boot | `reboot` e depois `wg show wg0` | interface de volta com todos os peers |
 | Tabela própria | `nft list table inet wgm_wg0` | regras de isolamento e invalid |
-| Porta | `ss -lunp \| grep 51820` | escutando |
 | Handshake | `wg-server-manager peer list` após conectar o peer | handshake de poucos segundos |
 | Sem queda ao incluir peer | ping contínuo de um peer enquanto roda `peer add` | nenhuma perda |
 | Rota da LAN do site | `ip route show dev wg0` | LAN do peer `site` presente |
 | Isolamento | de um peer, ping no IP de outro peer | falha |
-| Conflito | `peer add X -L <LAN de outro peer>` | recusado com mensagem |
+| Conflito de LAN | `peer add X -t site -L <LAN de outro peer>` | recusado com mensagem |
 | Remoção | `peer del NOME -y` e reconectar com a config antiga | sem handshake; rota removida |
 | Firewall do host | `wg-server-manager status` | nenhum aviso pendente, ou ação tomada |
 
-## Problemas comuns
+## Solução de problemas
 
-- **Handshake "nunca":** porta UDP bloqueada no provedor ou no host (veja `status`), endpoint errado (`server set -e`), relógio ou chave pública trocada.
-- **Handshake ok, sem tráfego para a LAN do site:** `ip_forward` desligado no roteador do site, firewall do site bloqueando o forward, ou `-L` não cadastrado no servidor.
-- **Cliente navega mas não acessa a rede interna:** `-A` do peer não inclui a rede; ajuste com `peer allowed NOME -A auto` e reexporte.
-- **Trafega até o servidor e para:** `FORWARD DROP` do Docker ou firewalld; aplique as regras que o `status` mostra.
-- **DNS não funciona no cliente Linux:** instale `resolvconf` ou `openresolv` no cliente (o `wg-quick` usa para aplicar `DNS =`).
+### Handshake "nunca"
 
-## Limitações desta versão
+- **Sintoma:** `peer list` mostra o peer sem handshake; o cliente fica tentando.
+- **Causa raiz:** pacote UDP não chega ao servidor (porta bloqueada no provedor, no host ou sem encaminhamento na borda), endpoint errado, chave pública trocada ou relógio muito fora.
+- **Ação corretiva:** rode `tcpdump -ni any udp port 51820` no servidor enquanto o peer tenta. Sem pacote: libere a porta no provedor e na borda e confira o `status`. Com pacote e sem resposta: confira o endpoint (`server set -e`) e a chave pública do peer.
+- **Prevenção:** valide a porta com o `tcpdump` antes de distribuir configs; use `--pubkey` para o peer gerar a chave e evitar troca.
 
-IPv4 apenas; não importa `.conf` existente (o `init` recusa sobrescrever); porta de escuta fixa após o `init`. Detalhes e alternativas avaliadas em `docs/ADR-001-gerador-wireguard.md`.
+### `init` recusa a porta
 
-Licença MIT. EdenCore / Sagarys.
+- **Sintoma:** `[erro] Porta 51820/udp ja esta em uso neste host` ou `ja usada pela interface ...`.
+- **Causa raiz:** outro socket UDP já escuta nessa porta (WireGuard criado à mão, OpenVPN, DNS) ou outra interface do script já a usa.
+- **Ação corretiva:** veja quem usa com `ss -lunp 'sport = :51820'` e `wg show all listen-port`; escolha outra porta com `-p`.
+- **Prevenção:** reserve uma faixa de portas para os túneis e documente qual interface usa cada uma.
+
+### Handshake ok, sem tráfego para a LAN do site
+
+- **Sintoma:** o peer `site` conecta, mas hosts da LAN dele não respondem.
+- **Causa raiz:** `ip_forward` desligado no roteador do site, firewall do site bloqueando o forward, ou `-L` não cadastrado no servidor.
+- **Ação corretiva:** confira `ip route show dev wg0` no servidor; se a LAN não aparece, rode `peer allowed NOME -L <rede>`. No site, libere o forward entre a interface WireGuard e a LAN.
+- **Prevenção:** cadastre o `-L` já no `peer add` e use o script `--mikrotik`, que traz o lembrete do forward.
+
+### Cliente navega, mas não acessa a rede interna
+
+- **Sintoma:** com a VPN ligada, internet funciona e a rede da empresa não.
+- **Causa raiz:** o `-A` do peer não inclui a rede interna.
+- **Ação corretiva:** `peer allowed NOME -A auto` e reexporte com `peer show`.
+- **Prevenção:** declare as redes atrás do servidor com `-l` no `init`; o `auto` passa a incluí-las.
+
+### Tráfego chega ao servidor e para
+
+- **Sintoma:** ping no IP do túnel do servidor responde; nada além dele.
+- **Causa raiz:** forward bloqueado no host (`FORWARD DROP` do Docker, firewalld ou chain nftables com `policy drop`).
+- **Ação corretiva:** aplique os comandos que o `status` mostra e grave-os no arquivo do firewall.
+- **Prevenção:** rode `status` depois de qualquer mudança no firewall do host ou atualização do Docker.
+
+### DNS não funciona no cliente Linux
+
+- **Sintoma:** túnel ativo, nomes não resolvem; `wg-quick` reclama de `resolvconf`.
+- **Causa raiz:** o `wg-quick` usa `resolvconf` para aplicar a linha `DNS =` e ele não está instalado.
+- **Ação corretiva:** instale `resolvconf` ou `openresolv` no cliente.
+- **Prevenção:** inclua o pacote na imagem padrão das estações Linux.
+
+## Limitações
+
+- IPv4 apenas.
+- Não importa `.conf` existente: o `init` recusa sobrescrever.
+- Porta de escuta fixa após o `init`. Para trocar, crie outra interface na porta nova, migre os peers e remova a antiga.
+
+Decisões de projeto e alternativas avaliadas em [`docs/ADR-001-gerador-wireguard.md`](docs/ADR-001-gerador-wireguard.md) e [`docs/ADR-002-painel-web.md`](docs/ADR-002-painel-web.md). Para contribuir, veja o [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Licença [MIT](LICENSE). EdenCore / Sagarys.
