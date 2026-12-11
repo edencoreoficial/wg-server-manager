@@ -7,6 +7,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). 
 ### Corrigido
 - `update`: a mensagem de erro da consulta à release agora diz o motivo: "Nenhuma release publicada" (404), "O GitHub recusou a consulta" (403/429, limite da API) ou "Sem acesso a api.github.com" (rede, DNS, firewall). Antes era sempre "Nao consegui consultar a ultima release".
 - `update` (instalar): a tentativa que falha ao consultar a release passa a ser registrada em `update --status`, em vez de só aparecer como unit `failed` no systemd.
+- `tools/release.sh`: o `SHA256SUMS` gerado no Windows (Git Bash) saía como `hash *arquivo`, formato que o `update` recusa ("SHA256SUMS sem wg-server-manager.sh"). Agora usa `sha256sum --text` (dois espaços), tira CR, confere o formato antes de assinar e publica o que está commitado (`git show`), não a árvore de trabalho, que no Windows pode estar com CRLF. Adicionado `.gitattributes` com `eol=lf`.
 - Painel 1.1.1, tela **Sistema**: o cartão "Serviço de atualização: inactive" confundia, porque a unit é oneshot e só roda durante a atualização. Foi trocado por "Atualização", com o estado em linguagem clara (nenhuma em andamento, em andamento, concluída, falhou, interrompida), igual ao do terminal.
 
 ### Adicionado
