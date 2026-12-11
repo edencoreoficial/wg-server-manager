@@ -2,6 +2,22 @@
 
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.5.0] - 2026-12-11
+
+### Adicionado
+- `backup [list]`: backup completo em `/etc/wireguard/wgm-backups/` (600) com estado e configs de todas as interfaces, `99-wgm.conf`, o script, o painel, a config do painel e as units. Mantém os 10 mais recentes (`WGM_BACKUP_KEEP`).
+- `update [--check | --status] [--version vX.Y.Z] [--allow-downgrade] [-y]`: instala a última release publicada. Confere assinatura minisign (chave pública embutida no script) e a versão no comentário assinado, confere SHA256 e sintaxe, faz backup, troca atômica com `.prev` e rollback automático.
+- `panel/wgm-update.service`: unit oneshot que executa o `update` fora do sandbox do painel.
+- Painel 1.1.0: tela **Sistema** com versão, status da última atualização, "Verificar atualização", "Atualizar agora" (com confirmação) e "Fazer backup agora". Auditoria `backup`, `update_check`, `update_start`.
+- `tools/release.sh`: monta, assina e publica a release na máquina de quem publica.
+- `install` passa a instalar `curl` e `minisign`.
+- Menu: `b` (backup) e `u` (atualizar).
+
+### Segurança
+- Só release com tag é instalada; commit do `main` nunca.
+- Downgrade recusado sem `--allow-downgrade`, para que uma release antiga e vulnerável não seja reinstalada por engano ou por manipulação da "última release".
+- Backup com chaves privadas não é servido pelo painel.
+
 ## [1.4.0] - 2026-12-11
 
 ### Adicionado

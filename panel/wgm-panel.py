@@ -35,7 +35,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 CONF_PATH = os.environ.get("WGM_PANEL_CONF", "/etc/wgm-panel/panel.conf")
 DEFAULTS = {
     "manager": "/usr/local/sbin/wg-server-manager",
@@ -144,6 +144,34 @@ def run_mgr(iface, *args, merge=True, timeout=90):
     except OSError as e:
         return 127, "[erro] Não foi possível executar {}: {}".format(CFG["manager"], e), ""
     return p.returncode, RE_ANSI.sub("", p.stdout or ""), RE_ANSI.sub("", p.stderr or "")
+
+
+def systemctl_value(unit, prop):
+    """Le uma propriedade da unit sem shell. Vazio se a unit nao existe ou sem systemd."""
+    try:
+        p = subprocess.run(["systemctl", "show", unit, "-p", prop, "--value"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10, env=ENV,
+                           check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    val = (p.stdout or "").strip()
+    try:
+        load = subprocess.run(["systemctl", "show", unit, "-p", "LoadState", "--value"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10, env=ENV,
+                              check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return val if (load.stdout or "").strip() == "loaded" else ""
+
+
+def systemctl_start(unit):
+    """Dispara a unit sem esperar (--no-block). Retorna o codigo do systemctl."""
+    try:
+        return subprocess.run(["systemctl", "start", "--no-block", unit], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, env=ENV,
+                              check=False).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return 1
 
 
 def parse_msgs(out):
@@ -432,7 +460,8 @@ class Handler(BaseHTTPRequestHandler):
                 full = u(p)
                 cls = ' class="on"' if cur == full else ""
                 return '<a{} href="{}">{}</a>'.format(cls, esc(u(p, i=iface)), label)
-            nav = ('<nav>{}{}{}</nav>'.format(a("/", "Painel"), a("/peer/new", "Novo peer"), a("/server", "Servidor"))
+            nav = ('<nav>{}{}{}{}</nav>'.format(a("/", "Painel"), a("/peer/new", "Novo peer"), a("/server", "Servidor"),
+                                                a("/system", "Sistema"))
                    + '<form method="post" action="{}"><input type="hidden" name="csrf" value="{}">'
                      '<button class="btn ghost sm">Sair</button></form>'.format(esc(u("/logout")), esc(self.sess["csrf"])))
         msgs = list(self.take_flash()) + list(extra_msgs)
@@ -856,6 +885,69 @@ class Handler(BaseHTTPRequestHandler):
         self.flash(parse_msgs(out) or [["ok" if rc == 0 else "err", "Removido." if rc == 0 else "Falhou."]])
         self.redirect(u("/") if rc == 0 else u("/server", i=iface))
 
+    # ---- sistema: versao, backup e atualizacao assinada
+    def system_iface(self):
+        return (list_ifaces() or ["wg0"])[0]
+
+    def system_get(self):
+        iface = self.system_iface()
+        _, st_out, _ = run_mgr(iface, "update", "--status")
+        _, bk_out, _ = run_mgr(iface, "backup", "list")
+        upd_unit = systemctl_value("wgm-update.service", "ActiveState")
+        running = upd_unit in ("activating", "active")
+        status_html = "".join(f'<div class="flash {c}">{esc(t)}</div>' for c, t in parse_msgs(st_out))
+        backups = [ln for ln in bk_out.splitlines() if ln and not ln.startswith("[")]
+        bk_html = ('<pre class="mono">{}</pre>'.format(esc("\n".join(backups))) if backups
+                   else '<p class="help">Nenhum backup ainda.</p>')
+        upd_btn = ('<p class="help">Atualização em andamento. Recarregue esta página em instantes.</p>' if running else
+                   '<label class="chk"><input type="checkbox" name="confirm" value="1" required> '
+                   'Confirmo: fazer backup e instalar a última release assinada</label>'
+                   '<div class="actions"><button class="btn acc">Atualizar agora</button></div>')
+        body = (
+            '<h1>Sistema</h1><div class="cards">'
+            '<div class="card"><div class="k">Painel</div><div class="v mono">{pv}</div></div>'
+            '<div class="card"><div class="k">Serviço de atualização</div><div class="v mono">{unit}</div></div></div>'
+            '<h2>Atualização</h2><div class="box">{status}'
+            '<p>Só instala release publicada (tag vX.Y.Z) com SHA256SUMS assinado pela chave de release. '
+            'Antes de trocar qualquer arquivo, faz backup completo. Se a versão nova falhar no teste, volta a anterior.</p>'
+            '<form method="post" action="{chk}">{csrf}<div class="actions"><button class="btn">Verificar atualização</button></div></form>'
+            '<form method="post" action="{upd}">{csrf}{btn}</form></div>'
+            '<h2>Backup</h2><div class="box">'
+            '<p>Estado e configs de todas as interfaces, o script, o painel e a config do painel. '
+            'Fica em /etc/wireguard/wgm-backups/ (pasta 700) e contém chaves privadas: copie por SSH (scp) e guarde cifrado.</p>'
+            '{bk}<form method="post" action="{bkp}">{csrf}<div class="actions"><button class="btn">Fazer backup agora</button></div></form></div>'
+        ).format(pv=esc(VERSION), unit=esc(upd_unit or "não instalado"), status=status_html,
+                 chk=esc(u("/system/check")), upd=esc(u("/system/update")), bkp=esc(u("/system/backup")),
+                 csrf=self.csrf_input(), btn=upd_btn, bk=bk_html)
+        self.send_html(self.page("Sistema", body, iface))
+
+    def system_check_post(self):
+        rc, out, _ = run_mgr(self.system_iface(), "update", "--check", timeout=90)
+        self.audit("update_check", rc=rc)
+        self.flash(parse_msgs(out) or [["err", "Falha ao consultar a última release."]])
+        self.redirect(u("/system"))
+
+    def system_update_post(self):
+        if self.form.get("confirm") != "1":
+            self.flash([["warn", "Marque a confirmação para atualizar."]])
+            return self.redirect(u("/system"))
+        # A atualizacao roda na unit wgm-update.service, fora do sandbox do painel: o painel
+        # nao tem (nem deve ter) permissao de escrita em /usr/local. Ela reinicia o painel ao final.
+        rc = systemctl_start("wgm-update.service")
+        self.audit("update_start", rc=rc)
+        if rc == 0:
+            self.flash([["i", ("Atualização iniciada. O painel reinicia ao final: recarregue esta página em 1 minuto. "
+                               "Detalhes: journalctl -u wgm-update")]])
+        else:
+            self.flash([["err", "Não consegui iniciar o wgm-update.service. Ele está instalado? Veja o README do painel."]])
+        self.redirect(u("/system"))
+
+    def system_backup_post(self):
+        rc, out, _ = run_mgr(self.system_iface(), "backup", timeout=120)
+        self.audit("backup", rc=rc)
+        self.flash(parse_msgs(out) or [["err", "Falha no backup."]])
+        self.redirect(u("/system"))
+
 
 ROUTES = {
     ("GET", "/"): Handler.dashboard,
@@ -871,6 +963,10 @@ ROUTES = {
     ("POST", "/server/set"): Handler.server_set_post,
     ("POST", "/server/apply"): Handler.server_apply_post,
     ("POST", "/server/delete"): Handler.server_delete_post,
+    ("GET", "/system"): Handler.system_get,
+    ("POST", "/system/check"): Handler.system_check_post,
+    ("POST", "/system/update"): Handler.system_update_post,
+    ("POST", "/system/backup"): Handler.system_backup_post,
     ("POST", "/logout"): Handler.logout,
 }
 

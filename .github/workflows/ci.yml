@@ -18,7 +18,7 @@ jobs:
         run: bash -n wg-server-manager.sh
 
       - name: ShellCheck
-        run: shellcheck -S warning wg-server-manager.sh
+        run: shellcheck -S warning wg-server-manager.sh tools/release.sh
 
       - name: Painel compila
         run: python3 -m py_compile panel/wgm-panel.py
@@ -77,3 +77,56 @@ jobs:
           $S -i wgci5 init -a 10.96.0.1/24 -p 1830 -e vpn.exemplo.com.br
           deve_falhar $S -i naoexiste server del -y
           $S -i wgci peer del NOTE-B -y
+
+      - name: Backup e atualizacao assinada (release local, sem rede)
+        run: |
+          set -eu
+          sudo apt-get install -y -qq minisign
+          deve_falhar() { if "$@"; then echo "ERRO: deveria ter recusado: $*"; exit 1; fi; }
+          L=$(mktemp -d); R="$L/rel/v9.0.0"; M="$L/sbin/wg-server-manager"
+          mkdir -p "$L/sbin" "$L/lib" "$L/wg" "$R"
+          install -m 750 wg-server-manager.sh "$M"
+          cp panel/wgm-panel.py "$L/lib/"
+          export WG_DIR="$L/wg" WGM_PANEL_PY="$L/lib/wgm-panel.py" WGM_UPDATE_BASE="file://$L/rel"
+          minisign -G -W -p "$L/t.pub" -s "$L/t.key"
+          minisign -G -W -p "$L/e.pub" -s "$L/e.key"
+          KT=$(sed -n 2p "$L/t.pub")
+          sed 's/^readonly VERSION=.*/readonly VERSION="9.0.0"/' wg-server-manager.sh > "$R/wg-server-manager.sh"
+          cp panel/wgm-panel.py "$R/"
+          (cd "$R" && sha256sum wg-server-manager.sh wgm-panel.py > SHA256SUMS)
+          assina() { rm -f "$R/SHA256SUMS.minisig"; minisign -S -s "$1" -m "$R/SHA256SUMS" -x "$R/SHA256SUMS.minisig" -t "$2" </dev/null; }
+          U() { sudo -E env WGM_UPDATE_PUBKEY="$KT" "$M" "$@"; }
+          V0=$(sudo "$M" version)
+
+          # backup
+          sudo -E "$M" backup
+          sudo -E "$M" backup list | grep -q 'wgm-backups/wgm-'
+          # sem chave publica configurada: recusa
+          assina "$L/t.key" "wg-server-manager v9.0.0"
+          deve_falhar sudo -E "$M" update --version v9.0.0 -y
+          # assinatura de outra chave: recusa
+          assina "$L/e.key" "wg-server-manager v9.0.0"
+          deve_falhar U update --version v9.0.0 -y
+          # assinatura valida para outra versao: recusa
+          assina "$L/t.key" "wg-server-manager v8.0.0"
+          deve_falhar U update --version v9.0.0 -y
+          # assinatura valida, arquivo adulterado: recusa
+          assina "$L/t.key" "wg-server-manager v9.0.0"
+          cp "$R/wgm-panel.py" "$L/orig.py"; echo '# adulterado' >> "$R/wgm-panel.py"
+          deve_falhar U update --version v9.0.0 -y
+          cp "$L/orig.py" "$R/wgm-panel.py"
+          # nada foi trocado pelas tentativas recusadas
+          test "$(sudo "$M" version)" = "$V0"
+          # check pela API (arquivo local)
+          echo '{"tag_name": "v9.0.0"}' > "$L/api.json"
+          sudo -E env WGM_UPDATE_API="file://$L/api.json" "$M" update --check | grep -q '9.0.0'
+          # atualizacao valida
+          U update --version v9.0.0 -y
+          sudo "$M" version | grep -q ' 9.0.0$'
+          sudo test -f "$M.prev"
+          sudo test -f "$L/lib/wgm-panel.py.prev"
+          sudo -E "$M" update --status | grep -q '9.0.0'
+          # mesma versao de novo: nada a fazer; downgrade sem --allow-downgrade: recusa
+          U update --version v9.0.0 -y
+          mkdir -p "$L/rel/v1.0.0"
+          deve_falhar U update --version v1.0.0 -y

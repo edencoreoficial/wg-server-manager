@@ -26,10 +26,12 @@ install -m 644 panel/wgm-panel.py /usr/local/lib/wgm-panel/wgm-panel.py
 install -d -m 700 /etc/wgm-panel
 install -m 600 panel/panel.conf.example /etc/wgm-panel/panel.conf
 python3 /usr/local/lib/wgm-panel/wgm-panel.py --set-password      # mínimo 12 caracteres
-install -m 644 panel/wgm-panel.socket panel/wgm-panel.service /etc/systemd/system/
+install -m 644 panel/wgm-panel.socket panel/wgm-panel.service panel/wgm-update.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now wgm-panel.socket
 ```
+
+O `wgm-update.service` não fica habilitado nem rodando: ele só executa quando alguém clica em "Atualizar agora" na tela Sistema (ou roda `systemctl start wgm-update.service`). Para o botão funcionar, a VM precisa de `curl` e `minisign` (`wg-server-manager install` já instala).
 
 Confira que só o socket está ativo (o serviço sobe no primeiro acesso):
 
@@ -80,6 +82,7 @@ O tráfego do container para o IP do host passa pela chain `input` do host, não
 | Painel | Interface ativa ou parada, serviço, peers online, tabela de peers com estado, handshake, tráfego e origem real |
 | Novo peer | Nome, tipo (client ou site), redes atrás do peer, o que o peer manda pelo túnel, IP opcional, chave pública opcional, PSK |
 | Peer | Detalhes, AllowedIPs dos dois lados, baixar `.conf` ou `.rsc`, QR code, alterar allowed address, apagar chave privada, remover |
+| Sistema | Versão instalada, resultado da última atualização, verificar e instalar a release assinada, fazer backup e listar os backups (sem download) |
 | Servidor | Criar o servidor, alterar endpoint, DNS, redes, NAT e isolamento, regerar e aplicar, diagnóstico (inclui avisos de firewall do host), remover o servidor com confirmação digitada e backup automático |
 
 Configuração com chave privada fica recolhida e só aparece por clique.
@@ -97,7 +100,7 @@ Configuração com chave privada fica recolhida e só aparece por clique.
   ```bash
   journalctl -u wgm-panel -g AUDIT
   ```
-  As ações registradas: `login_ok`, `login_falhou`, `login_bloqueado`, `csrf_rejeitado`, `peer_add`, `peer_allowed`, `peer_download`, `peer_wipe_key`, `peer_del`, `server_init`, `server_set`, `server_apply`, `server_del`. Bom insumo para regra no Wazuh (T1110 brute force, T1552.004 download de chave privada).
+  As ações registradas: `login_ok`, `login_falhou`, `login_bloqueado`, `csrf_rejeitado`, `peer_add`, `peer_allowed`, `peer_download`, `peer_wipe_key`, `peer_del`, `server_init`, `server_set`, `server_apply`, `server_del`, `backup`, `update_check`, `update_start`. O resultado da atualização fica em `journalctl -u wgm-update`. Bom insumo para regra no Wazuh (T1110 brute force, T1552.004 download de chave privada).
 
 ## Testes obrigatórios antes de produção
 
