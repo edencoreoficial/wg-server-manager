@@ -2,6 +2,14 @@
 
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.5.2] - 2026-12-11
+
+### Corrigido
+- Painel 1.1.2, tela **Sistema**: depois da 1.1.1 sumiram a linha "Versao instalada" e o resultado da ultima atualizacao, porque a leitura de `update --state` sobrescrevia a de `update --status`. Corrigido, e a tela agora tem um cartao com a versao do `wg-server-manager` (a do painel ja aparecia).
+
+### Adicionado
+- `tests/test_painel_sistema.py` (roda no CI): confere o HTML da tela Sistema com respostas fixas, para essa regressao nao voltar.
+
 ## [1.5.1] - 2026-12-11
 
 ### Corrigido

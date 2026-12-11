@@ -35,7 +35,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 CONF_PATH = os.environ.get("WGM_PANEL_CONF", "/etc/wgm-panel/panel.conf")
 DEFAULTS = {
     "manager": "/usr/local/sbin/wg-server-manager",
@@ -892,13 +892,16 @@ class Handler(BaseHTTPRequestHandler):
     def system_get(self):
         iface = self.system_iface()
         _, st_out, _ = run_mgr(iface, "update", "--status")
+        _, ver_out, _ = run_mgr(iface, "version")
+        found = re.search(r"\d+\.\d+\.\d+", ver_out)
+        script_ver = found.group(0) if found else "?"
         _, bk_out, _ = run_mgr(iface, "backup", "list")
         upd_unit = systemctl_value("wgm-update.service", "ActiveState")
         running = upd_unit in ("activating", "active")
         # Mesmo dado do terminal (wg-server-manager update --state). O estado da unit systemd
         # sozinho confunde: ela e oneshot, so roda durante a atualizacao e o normal e "inactive".
-        _, st_out, _ = run_mgr(iface, "update", "--state")
-        words = st_out.split()
+        _, state_out, _ = run_mgr(iface, "update", "--state")
+        words = state_out.split()
         token = words[-1] if words and words[-1] in ("nenhuma", "ok", "erro", "andamento") else "nenhuma"
         if running or token == "andamento":
             upd_label, upd_note = ("Em andamento", "Recarregue a página em instantes.") if running else (
@@ -919,6 +922,7 @@ class Handler(BaseHTTPRequestHandler):
                    '<div class="actions"><button class="btn acc">Atualizar agora</button></div>')
         body = (
             '<h1>Sistema</h1><div class="cards">'
+            '<div class="card"><div class="k">wg-server-manager</div><div class="v mono">{sv}</div></div>'
             '<div class="card"><div class="k">Painel</div><div class="v mono">{pv}</div></div>'
             '<div class="card"><div class="k">Atualização</div><div class="v">{ulabel}</div>'
             '<div class="help">{unote}</div></div></div>'
@@ -931,7 +935,7 @@ class Handler(BaseHTTPRequestHandler):
             '<p>Estado e configs de todas as interfaces, o script, o painel e a config do painel. '
             'Fica em /etc/wireguard/wgm-backups/ (pasta 700) e contém chaves privadas: copie por SSH (scp) e guarde cifrado.</p>'
             '{bk}<form method="post" action="{bkp}">{csrf}<div class="actions"><button class="btn">Fazer backup agora</button></div></form></div>'
-        ).format(pv=esc(VERSION), ulabel=esc(upd_label), unote=esc(upd_note), status=status_html,
+        ).format(sv=esc(script_ver), pv=esc(VERSION), ulabel=esc(upd_label), unote=esc(upd_note), status=status_html,
                  chk=esc(u("/system/check")), upd=esc(u("/system/update")), bkp=esc(u("/system/backup")),
                  csrf=self.csrf_input(), btn=upd_btn, bk=bk_html)
         self.send_html(self.page("Sistema", body, iface))
