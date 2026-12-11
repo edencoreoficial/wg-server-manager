@@ -36,7 +36,7 @@ ASSUME_YES=0
 # SHA256SUMS foi assinado (minisign) com a chave privada que fica FORA do GitHub.
 # Quem invadir a conta do GitHub nao consegue publicar atualizacao aceita.
 readonly UPDATE_REPO="edencoreoficial/wg-server-manager"
-readonly UPDATE_PUBKEY_DEFAULT="U0xaPWWFsWs6Jns4vxhbrb96923c6YUxxkpqd8W44geAfEyxUG2S04Pu"   # 2a linha do wgm-release.pub; vazio = update desativado
+readonly UPDATE_PUBKEY_DEFAULT="U0x3RzJLA51rxiJqDjZzAhEGaukunEZ62Z7OfBCAUnxOcZA6MuuErRaX"   # 2a linha do wgm-release.pub; vazio = update desativado
 SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
 PANEL_PY=${WGM_PANEL_PY:-/usr/local/lib/wgm-panel/wgm-panel.py}
 BACKUP_KEEP=${WGM_BACKUP_KEEP:-10}
