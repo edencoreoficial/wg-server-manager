@@ -27,6 +27,8 @@ Nunca envie chaves privadas, PresharedKeys, senhas ou dados de clientes reais. G
 
 ## Escopo
 
-Está no escopo: `wg-server-manager.sh`, `panel/wgm-panel.py` e as units e exemplos de configuração deste repositório.
+Está no escopo: `wg-server-manager.sh`, `panel/wgm-panel.py`, `tools/release.sh` e as units e exemplos de configuração deste repositório.
+
+As releases são assinadas com minisign. A chave pública está em `UPDATE_PUBKEY_DEFAULT`, no início do `wg-server-manager.sh`. Uma release no GitHub cujo `SHA256SUMS.minisig` não confere com essa chave não é oficial: reporte pelo canal privado.
 
 Fora do escopo: vulnerabilidades do próprio WireGuard, do kernel, do Python ou do sistema operacional. Reporte essas aos respectivos projetos.

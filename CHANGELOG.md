@@ -2,6 +2,33 @@
 
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.5.0] - 2026-12-11
+
+### Adicionado
+- `backup [list]`: backup completo em `/etc/wireguard/wgm-backups/` (600) com estado e configs de todas as interfaces, `99-wgm.conf`, o script, o painel, a config do painel e as units. Mantém os 10 mais recentes (`WGM_BACKUP_KEEP`).
+- `update [--check | --status] [--version vX.Y.Z] [--allow-downgrade] [-y]`: instala a última release publicada. Confere assinatura minisign (chave pública embutida no script) e a versão no comentário assinado, confere SHA256 e sintaxe, faz backup, troca atômica com `.prev` e rollback automático.
+- `panel/wgm-update.service`: unit oneshot que executa o `update` fora do sandbox do painel.
+- Painel 1.1.0: tela **Sistema** com versão, status da última atualização, "Verificar atualização", "Atualizar agora" (com confirmação) e "Fazer backup agora". Auditoria `backup`, `update_check`, `update_start`.
+- `tools/release.sh`: monta, assina e publica a release na máquina de quem publica.
+- `install` passa a instalar `curl` e `minisign`.
+- Menu: `b` (backup) e `u` (atualizar).
+
+### Segurança
+- Só release com tag é instalada; commit do `main` nunca.
+- Downgrade recusado sem `--allow-downgrade`, para que uma release antiga e vulnerável não seja reinstalada por engano ou por manipulação da "última release".
+- Backup com chaves privadas não é servido pelo painel.
+
+## [1.4.0] - 2026-12-11
+
+### Adicionado
+- `server del [-y]`: remove o servidor (túnel) e todos os peers. Sem `-y`, pede o nome da interface como confirmação. Antes de apagar, grava backup completo em `/etc/wireguard/wgm-removidos/<iface>-<data>.tar.gz` (600), derruba e desabilita o `wg-quick@<iface>`, garante a remoção da tabela `wgm_<iface>`, apaga as chaves com `shred` e libera a porta UDP.
+- Menu: opção 11, "Remover servidor (túnel)".
+- Painel: seção "Remover servidor" na tela Servidor, com confirmação digitando o nome da interface e auditoria `server_del`.
+
+### Segurança
+- O backup fica dentro de `/etc/wireguard` (pasta 700) porque o painel roda com `ProtectSystem=strict` e `ProtectHome=yes`. Ele contém chaves privadas: apague quando não precisar mais.
+- O firewall do host continua intocado: regras criadas à mão para a porta e a interface removidas são apontadas, não apagadas.
+
 ## [1.3.2] - 2026-12-11
 
 ### Corrigido

@@ -4,3 +4,4 @@ __pycache__/
 *.psk
 *.conf
 !panel/nginx-wgm-panel.conf
+dist/

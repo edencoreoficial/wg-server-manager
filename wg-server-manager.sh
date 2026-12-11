@@ -4,7 +4,7 @@
 #  Gerador de servidor e peers WireGuard para Debian e demais distros Linux
 #  com systemd (Ubuntu, RHEL/Rocky/Alma/Fedora, Arch, openSUSE).
 #
-#  EdenCore / Sagarys  |  Licenca MIT  |  v1.3.2
+#  EdenCore / Sagarys  |  Licenca MIT  |  v1.5.0
 #
 #  Seguranca por Design
 #  - umask 077: chaves, estado e <iface>.conf nascem 600; pastas 700.
@@ -26,11 +26,21 @@ set -Eeuo pipefail
 umask 077
 shopt -s nullglob
 
-readonly VERSION="1.3.2"
+readonly VERSION="1.5.0"
 readonly PROG=${0##*/}
 WG_DIR=${WG_DIR:-/etc/wireguard}
 IFACE=${WGM_IFACE:-wg0}
 ASSUME_YES=0
+
+# Atualizacao assinada. UPDATE_PUBKEY e a ancora de confianca: so entra release cujo
+# SHA256SUMS foi assinado (minisign) com a chave privada que fica FORA do GitHub.
+# Quem invadir a conta do GitHub nao consegue publicar atualizacao aceita.
+readonly UPDATE_REPO="edencoreoficial/wg-server-manager"
+readonly UPDATE_PUBKEY_DEFAULT=""   # 2a linha do wgm-release.pub; vazio = update desativado
+SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
+PANEL_PY=${WGM_PANEL_PY:-/usr/local/lib/wgm-panel/wgm-panel.py}
+BACKUP_KEEP=${WGM_BACKUP_KEEP:-10}
+LAST_BACKUP=''
 
 S_KEYS=(S_IFACE S_ADDR S_PORT S_ENDPOINT S_DNS S_MTU S_LANS S_NAT_IF S_ISOLATE S_KEEPALIVE S_CREATED)
 P_KEYS=(P_NAME P_TYPE P_IP P_LANS P_CLIENT_ALLOWED P_KEEPALIVE P_CREATED)
@@ -650,15 +660,17 @@ cmd_install() {
       export DEBIAN_FRONTEND=noninteractive
       apt-get update -qq
       apt-get install -y -qq wireguard-tools nftables iproute2 util-linux
-      apt-get install -y -qq qrencode || warn "qrencode indisponivel: sem QR code." ;;
+      apt-get install -y -qq qrencode || warn "qrencode indisponivel: sem QR code."
+      apt-get install -y -qq curl minisign || warn "curl/minisign indisponiveis: sem atualizacao pelo update." ;;
     *" fedora "*|*" rhel "*|*" centos "*|*" rocky "*|*" almalinux "*|*" ol "*)
       dnf install -y wireguard-tools nftables iproute util-linux
-      dnf install -y qrencode || warn "qrencode indisponivel (no RHEL e clones vem do EPEL)." ;;
+      dnf install -y qrencode || warn "qrencode indisponivel (no RHEL e clones vem do EPEL)."
+      dnf install -y curl minisign || warn "minisign indisponivel (no RHEL e clones vem do EPEL): sem update." ;;
     *" arch "*)
-      pacman -Sy --noconfirm --needed wireguard-tools nftables iproute2 util-linux qrencode ;;
+      pacman -Sy --noconfirm --needed wireguard-tools nftables iproute2 util-linux qrencode curl minisign ;;
     *" suse "*|*" opensuse "*)
-      zypper -n in wireguard-tools nftables iproute2 util-linux qrencode ;;
-    *) die "Distro nao reconhecida. Instale: wireguard-tools nftables iproute2 util-linux (qrencode opcional)." ;;
+      zypper -n in wireguard-tools nftables iproute2 util-linux qrencode curl minisign ;;
+    *) die "Distro nao reconhecida. Instale: wireguard-tools nftables iproute2 util-linux (qrencode, curl e minisign opcionais)." ;;
   esac
   if ! modprobe wireguard 2>/dev/null && [[ ! -d /sys/module/wireguard ]]; then
     warn "Modulo wireguard nao carregou. Kernel 5.6+ ja traz; em kernel antigo instale o modulo da distro."
@@ -952,6 +964,258 @@ cmd_server_set() {
   fi
 }
 
+# Remove o servidor da interface. Antes de apagar, grava backup completo (chaves incluidas)
+# em $WG_DIR/wgm-removidos/, que fica dentro de /etc/wireguard porque o painel roda com
+# ProtectSystem=strict e so escreve ali. Restaurar = extrair o backup e rodar apply.
+cmd_server_del() {
+  load_server
+  local a npeers stamp bdir bfile f items=()
+  while (($#)); do
+    case $1 in
+      -y|--yes) ASSUME_YES=1; shift ;;
+      *) die "Opcao desconhecida para server del: $1" ;;
+    esac
+  done
+  npeers=$(peer_names | wc -l)
+  if ((! ASSUME_YES)); then
+    warn "Remove $IFACE ($S_NET, $S_PORT/udp) e $npeers peer(s). Quem esta conectado cai na hora."
+    read -rp "Digite o nome da interface para confirmar: " a || a=''
+    [[ $a == "$IFACE" ]] || { info "Cancelado."; return 0; }
+  fi
+
+  stamp=$(date +%Y%m%d-%H%M%S)
+  bdir="$WG_DIR/wgm-removidos"
+  bfile="$bdir/$IFACE-$stamp.tar.gz"
+  mkdir -p "$bdir"
+  chmod 700 "$bdir"
+  [[ -f $CONF ]] && items+=("$IFACE.conf")
+  items+=("wgm/$IFACE")
+  tar -C "$WG_DIR" --exclude="wgm/$IFACE/.lock" -czf "$bfile" "${items[@]}" \
+    || die "Falha no backup; nada foi removido."
+  chmod 600 "$bfile"
+
+  if has_systemd; then systemctl disable --now "wg-quick@$IFACE" >/dev/null 2>&1 || true; fi
+  if iface_up; then wg-quick down "$CONF" >/dev/null 2>&1 || ip link del dev "$IFACE" 2>/dev/null || true; fi
+  if iface_up; then die "Nao consegui derrubar $IFACE. Nada foi apagado; backup em $bfile."; fi
+  # O PostDown ja remove a tabela; isto cobre interface que estava parada com a tabela carregada.
+  if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then nft delete table inet "$NFT_TABLE" || true; fi
+
+  while IFS= read -r -d '' f; do secure_rm "$f"; done \
+    < <(find "$STATE" -type f \( -name '*.key' -o -name psk \) -print0)
+  rm -rf -- "$STATE"
+  rm -f -- "$CONF"
+
+  ok "Servidor $IFACE removido ($npeers peer(s)). Porta $S_PORT/udp liberada."
+  info "Backup com chaves privadas, apague quando nao precisar mais: $bfile"
+  info "Restaurar: tar -C $WG_DIR -xzf $bfile && $PROG -i $IFACE apply && systemctl enable --now wg-quick@$IFACE"
+  info "Regras que voce criou no firewall do host para $S_PORT/udp e $IFACE continuam la. Remova se nao forem mais usadas."
+  if [[ -z $(compgen -G "$WG_DIR/wgm/*/server.env" || true) ]]; then
+    info "Nenhuma interface restante. /etc/sysctl.d/99-wgm.conf (ip_forward) foi mantido: apague se nada mais roteia neste host."
+  fi
+}
+
+# ----------------------------------------------------------------- backup ----
+# Backup de tudo que o wg-server-manager usa: estado e configs de todas as interfaces,
+# sysctl, o proprio script, o painel, a config do painel e as units. Fica em
+# $WG_DIR/wgm-backups (pasta 700; o painel so escreve dentro de /etc/wireguard).
+cmd_backup() {
+  case ${1:-create} in
+    create)  backup_create ;;
+    list|ls) backup_list ;;
+    *) die "Uso: $PROG backup [list]" ;;
+  esac
+}
+backup_create() {
+  local bdir stamp bfile p n items=() old=()
+  [[ $BACKUP_KEEP =~ ^[1-9][0-9]{0,2}$ ]] || die "WGM_BACKUP_KEEP invalido: $BACKUP_KEEP"
+  bdir="$WG_DIR/wgm-backups"
+  mkdir -p "$bdir"
+  chmod 700 "$bdir"
+  stamp=$(date +%Y%m%d-%H%M%S)
+  bfile="$bdir/wgm-$stamp.tar.gz"
+  n=1
+  while [[ -e $bfile ]]; do bfile="$bdir/wgm-$stamp-$((n++)).tar.gz"; done
+  for p in "$WG_DIR" /etc/sysctl.d/99-wgm.conf "$SELF" "$PANEL_PY" /etc/wgm-panel/panel.conf \
+           /etc/systemd/system/wgm-panel.socket /etc/systemd/system/wgm-panel.service \
+           /etc/systemd/system/wgm-update.service; do
+    if [[ -e $p ]]; then items+=("${p#/}"); fi
+  done
+  if ! tar -C / --exclude="${bdir#/}" --exclude="${WG_DIR#/}/wgm-removidos" --exclude='*/.lock' \
+         --exclude='*/.wgm-update.lock' -czf "$bfile" "${items[@]}"; then
+    rm -f -- "$bfile"
+    die "Falha ao criar o backup."
+  fi
+  chmod 600 "$bfile"
+  LAST_BACKUP=$bfile
+  # Retencao: mantem os BACKUP_KEEP mais recentes, por data de modificacao
+  mapfile -t old < <(backup_files | tail -n +"$((BACKUP_KEEP + 1))")
+  for n in "${old[@]}"; do [[ -n $n ]] && rm -f -- "$n"; done
+  ok "Backup criado: $bfile ($(du -h "$bfile" | cut -f1))"
+  info "Contem chaves privadas e o hash da senha do painel. Copie por SSH (scp) e guarde cifrado."
+}
+backup_files() {  # mais recente primeiro
+  find "$WG_DIR/wgm-backups" -maxdepth 1 -type f -name 'wgm-*.tar.gz' -printf '%T@ %p\n' 2>/dev/null \
+    | sort -rn | cut -d' ' -f2-
+}
+backup_list() {
+  local f found=0
+  while IFS= read -r f; do
+    [[ -n $f ]] || continue
+    found=1
+    printf '%s  %s\n' "$(du -h "$f" | cut -f1)" "$f"
+  done < <(backup_files)
+  ((found)) || info "Nenhum backup em $WG_DIR/wgm-backups."
+  return 0
+}
+
+# ------------------------------------------------------------- atualizacao ----
+valid_tag() { [[ $1 =~ ^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; }
+ver_gt() {  # $1 > $2 (SemVer simples)
+  [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1) == "$1" ]]
+}
+fetch_url() {  # url [arquivo]
+  local opts=(-fsSL --max-time 60 --retry 2)
+  if [[ $1 == https://* ]]; then
+    opts+=(--proto '=https' --tlsv1.2)
+  else
+    warn "Origem nao HTTPS (aceito so para teste em lab): $1"
+  fi
+  if [[ -n ${2:-} ]]; then curl "${opts[@]}" -o "$2" -- "$1"; else curl "${opts[@]}" -- "$1"; fi
+}
+update_pubkey() {
+  if [[ -n ${WGM_UPDATE_PUBKEY:-} ]]; then
+    warn "Chave publica de atualizacao vinda de WGM_UPDATE_PUBKEY (uso de lab)."
+    echo "$WGM_UPDATE_PUBKEY"
+  else
+    echo "$UPDATE_PUBKEY_DEFAULT"
+  fi
+}
+update_latest_tag() {
+  local api json tag
+  api=${WGM_UPDATE_API:-https://api.github.com/repos/$UPDATE_REPO/releases/latest}
+  json=$(fetch_url "$api") || die "Nao consegui consultar a ultima release ($api)."
+  tag=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$json" | head -n1)
+  valid_tag "$tag" || die "Nenhuma release valida publicada em $UPDATE_REPO."
+  echo "$tag"
+}
+update_status_write() {  # resultado de para mensagem
+  # shellcheck disable=SC2034  # gravadas por referencia indireta em save_kv
+  U_TIME=$(date '+%F %T') U_RESULT=$1 U_FROM=$2 U_TO=$3 U_MSG=${4//$'\n'/ }
+  save_kv "$WG_DIR/wgm-update.status" U_TIME U_RESULT U_FROM U_TO U_MSG
+  chmod 600 "$WG_DIR/wgm-update.status"
+}
+update_status_show() {
+  local f="$WG_DIR/wgm-update.status"
+  info "Versao instalada: $VERSION"
+  if [[ ! -f $f ]]; then info "Nenhuma atualizacao feita por este host ainda."; return 0; fi
+  U_TIME='' U_RESULT='' U_FROM='' U_TO='' U_MSG=''
+  load_kv "$f" U
+  case $U_RESULT in
+    ok)      ok   "Ultima atualizacao ($U_TIME): $U_FROM -> $U_TO. $U_MSG" ;;
+    running) info "Atualizacao em andamento desde $U_TIME: $U_FROM -> $U_TO." ;;
+    *)       warn "Ultima atualizacao falhou ($U_TIME): $U_FROM -> $U_TO. $U_MSG" ;;
+  esac
+}
+update_fail() {  # de para mensagem
+  update_status_write erro "$1" "$2" "$3"
+  die "$3"
+}
+update_rollback() {
+  [[ -f $SELF.prev ]] && mv -f -- "$SELF.prev" "$SELF"
+  [[ -f $PANEL_PY.prev ]] && mv -f -- "$PANEL_PY.prev" "$PANEL_PY"
+  return 0
+}
+# Fluxo: baixa a release -> confere assinatura (minisign) e versao no comentario assinado ->
+# confere SHA256 -> valida sintaxe -> backup -> troca atomica (mv) -> testa -> rollback se falhar.
+# A troca com mv cria um inode novo: o bash que esta rodando continua lendo o arquivo antigo.
+cmd_update() {
+  local mode=install tag='' new allow_down=0 key tmp base f comment v panel=0
+  while (($#)); do
+    case $1 in
+      --check)           mode=check; shift ;;
+      --status)          mode=status; shift ;;
+      --version)         tag=$(argv "$@"); shift 2 ;;
+      --allow-downgrade) allow_down=1; shift ;;
+      -y|--yes)          ASSUME_YES=1; shift ;;
+      *) die "Opcao desconhecida para update: $1" ;;
+    esac
+  done
+  if [[ $mode == status ]]; then update_status_show; return 0; fi
+  require_cmds curl
+  [[ -n $tag ]] || tag=$(update_latest_tag)
+  valid_tag "$tag" || die "Versao invalida: '$tag' (use vX.Y.Z)."
+  new=${tag#v}
+  if [[ $mode == check ]]; then
+    info "Instalada: $VERSION | Ultima release: $new"
+    if ver_gt "$new" "$VERSION"; then warn "Atualizacao disponivel: $VERSION -> $new"; else ok "Ja esta na versao mais recente."; fi
+    return 0
+  fi
+  if [[ $new == "$VERSION" ]]; then ok "Ja esta na versao $VERSION."; return 0; fi
+  if ! ver_gt "$new" "$VERSION" && ((! allow_down)); then
+    die "Release $new e mais antiga que a instalada ($VERSION). Para voltar de proposito: --version $tag --allow-downgrade"
+  fi
+  key=$(update_pubkey)
+  [[ -n $key ]] || die "Chave publica de atualizacao nao configurada nesta versao. Atualize manualmente (veja o README)."
+  require_cmds minisign sha256sum tar flock
+  confirm "Atualizar de $VERSION para $new (backup automatico antes)?" || { info "Cancelado."; return 0; }
+
+  exec 8>"$WG_DIR/.wgm-update.lock"
+  flock -n 8 || die "Outra atualizacao em andamento."
+  update_status_write running "$VERSION" "$new" ""
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064  # expande agora: o caminho do tmp desta execucao
+  trap "rm -rf -- '$tmp'" EXIT
+  base=${WGM_UPDATE_BASE:-https://github.com/$UPDATE_REPO/releases/download}/$tag
+  info "Baixando $tag de $base"
+  for f in SHA256SUMS SHA256SUMS.minisig wg-server-manager.sh wgm-panel.py; do
+    fetch_url "$base/$f" "$tmp/$f" || update_fail "$VERSION" "$new" "Falha ao baixar $f da release $tag."
+  done
+
+  comment=$(minisign -V -Q -m "$tmp/SHA256SUMS" -x "$tmp/SHA256SUMS.minisig" -P "$key" 2>/dev/null) \
+    || update_fail "$VERSION" "$new" "Assinatura invalida: SHA256SUMS nao foi assinado pela chave de release. Nada foi instalado."
+  [[ $comment == "wg-server-manager $tag" ]] \
+    || update_fail "$VERSION" "$new" "Assinatura valida, mas o comentario assinado e '$comment', nao 'wg-server-manager $tag'. Recusado."
+  for f in wg-server-manager.sh wgm-panel.py; do
+    grep -Eq "^[0-9a-f]{64}  $f\$" "$tmp/SHA256SUMS" || update_fail "$VERSION" "$new" "SHA256SUMS sem $f."
+  done
+  (cd "$tmp" && sha256sum --check --strict --quiet SHA256SUMS) \
+    || update_fail "$VERSION" "$new" "Checksum nao confere: download corrompido ou adulterado."
+  ok "Assinatura e checksum conferem (wg-server-manager $tag)."
+
+  bash -n "$tmp/wg-server-manager.sh" || update_fail "$VERSION" "$new" "Script novo com erro de sintaxe."
+  grep -qx "readonly VERSION=\"$new\"" "$tmp/wg-server-manager.sh" \
+    || update_fail "$VERSION" "$new" "Versao dentro do script nao confere com a release."
+  if [[ -f $PANEL_PY ]]; then
+    panel=1
+    python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$tmp/wgm-panel.py" \
+      || update_fail "$VERSION" "$new" "Painel novo com erro de sintaxe."
+  fi
+
+  backup_create
+
+  install -m 750 "$tmp/wg-server-manager.sh" "$SELF.new"
+  cp -p -- "$SELF" "$SELF.prev"
+  mv -f -- "$SELF.new" "$SELF"
+  if ((panel)); then
+    install -m 644 "$tmp/wgm-panel.py" "$PANEL_PY.new"
+    cp -p -- "$PANEL_PY" "$PANEL_PY.prev"
+    mv -f -- "$PANEL_PY.new" "$PANEL_PY"
+  fi
+  v=$("$SELF" version 2>/dev/null) || v=''
+  if [[ $v != *" $new" ]]; then
+    update_rollback
+    update_fail "$VERSION" "$new" "Versao nova nao respondeu ao teste; versao anterior restaurada."
+  fi
+
+  if ((panel)) && has_systemd && systemctl is-active --quiet wgm-panel.service; then
+    systemctl try-restart --no-block wgm-panel.service || true
+  fi
+  update_status_write ok "$VERSION" "$new" "Backup: $LAST_BACKUP"
+  ok "Atualizado: $VERSION -> $new."
+  info "Versao anterior guardada em $SELF.prev$( ((panel)) && echo " e $PANEL_PY.prev")."
+  info "Voltar: mv -f $SELF.prev $SELF$( ((panel)) && echo " && mv -f $PANEL_PY.prev $PANEL_PY")"
+}
+
 cmd_status() {
   load_server
   printf '%sInterface %s%s | rede %s | endpoint %s | NAT %s | isolamento %s\n' \
@@ -1111,7 +1375,9 @@ menu() {
    3) Adicionar peer                   8) Alterar servidor (endpoint, DNS, redes, NAT)
    4) Listar peers                     9) Status do tunel
    5) Exportar config do peer         10) Regerar e aplicar config
-   i) Trocar interface                 0) Sair
+   i) Trocar interface                11) Remover servidor (tunel)
+   b) Backup agora                     u) Verificar e instalar atualizacao
+                                       0) Sair
 EOF
     read -rp "Opcao: " op || exit 0
     case $op in
@@ -1125,6 +1391,9 @@ EOF
       8)  run with_lock menu_server ;;
       9)  run cmd_status ;;
       10) run with_lock cmd_apply ;;
+      11) run with_lock cmd_server_del ;;
+      b|B) run cmd_backup ;;
+      u|U) run cmd_update ;;
       i|I)
         read -rp "Interface: " new || true
         if [[ $new =~ ^[a-z][a-z0-9_-]{0,14}$ ]]; then IFACE=$new; set_paths; else warn "Nome invalido."; fi ;;
@@ -1140,7 +1409,7 @@ $PROG v$VERSION - gerador de servidor e peers WireGuard
 
 Uso: $PROG [-i IFACE] [comando]        (sem comando abre o menu)
 
-  install                              instala wireguard-tools, nftables, qrencode
+  install                              instala wireguard-tools, nftables, qrencode, minisign
   init  [-a 10.99.0.1/24] [-p 51820] [-e host[:porta]] [-d dns] [-l redes]
         [-n iface_nat|none] [--no-isolate] [-m 1420] [-k 25]
   peer add NOME [-t client|site] [-I ip] [-L redes_atras_do_peer]
@@ -1152,6 +1421,10 @@ Uso: $PROG [-i IFACE] [comando]        (sem comando abre o menu)
   peer del NOME [-y]
   server set [-e endpoint] [-d dns|none] [-l redes|none] [-n iface|none]
              [--isolate yes|no] [-k keepalive]
+  server del [-y]                      remove o servidor e os peers (backup antes)
+  backup [list]                        backup do estado, script e painel em wgm-backups/
+  update [--check|--status] [--version vX.Y.Z] [-y]
+                                       atualiza pela release assinada (backup antes)
   apply | status | json | version      (json: estado para o painel web, sem chaves privadas)
 
   -L  AllowedIPs no SERVIDOR: redes que ficam atras do peer (LAN do site).
@@ -1195,9 +1468,17 @@ main() {
         *) usage; exit 1 ;;
       esac ;;
     server)
-      [[ ${1:-} == set ]] || { usage; exit 1; }
-      shift; require_root; with_lock cmd_server_set "$@" ;;
+      sub=${1:-}
+      (($#)) && shift
+      require_root
+      case $sub in
+        set)     with_lock cmd_server_set "$@" ;;
+        del|rm)  with_lock cmd_server_del "$@" ;;
+        *) usage; exit 1 ;;
+      esac ;;
     apply)   require_root; with_lock cmd_apply ;;
+    backup)  require_root; cmd_backup "$@" ;;
+    update)  require_root; cmd_update "$@" ;;
     status)  require_root; cmd_status ;;
     json)    require_root; cmd_json ;;
     -h|--help|help)       usage ;;

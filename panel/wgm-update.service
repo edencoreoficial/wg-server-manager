@@ -1,0 +1,38 @@
+# wgm-update: atualizacao assinada do wg-server-manager e do painel.
+# Disparada pelo painel (systemctl start --no-block wgm-update.service) ou a mao.
+#
+# Seguranca por Design
+# - Roda fora do sandbox do painel: o painel nao tem escrita em /usr/local e continua sem ter.
+# - Escrita so onde a troca acontece: o script, a pasta do painel e /etc/wireguard (backup e status).
+# - So instala release cujo SHA256SUMS foi assinado com a chave minisign embutida no script.
+[Unit]
+Description=wgm-update (atualizacao assinada do wg-server-manager)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wg-server-manager update -y
+UMask=0077
+TimeoutStartSec=300
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/usr/local/sbin -/usr/local/lib/wgm-panel /etc/wireguard
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN
+MemoryMax=128M

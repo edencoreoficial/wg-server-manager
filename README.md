@@ -5,7 +5,7 @@ Gerador de servidor e peers WireGuard para Linux com systemd. Um único script B
 - Testado em Debian (bash 5, wireguard-tools, nftables).
 - Suporta também Ubuntu, RHEL, Rocky, Alma, Fedora, Arch e openSUSE.
 - Somente IPv4 nesta versão.
-- Versão atual: **1.3.2** (veja o [CHANGELOG](CHANGELOG.md)).
+- Versão atual: **1.5.0** (veja o [CHANGELOG](CHANGELOG.md)).
 
 ## Sumário
 
@@ -18,6 +18,7 @@ Gerador de servidor e peers WireGuard para Linux com systemd. Um único script B
 - [Referência de comandos](#referência-de-comandos)
 - [Firewall](#firewall)
 - [Arquivos, backup e restauração](#arquivos-backup-e-restauração)
+- [Atualização](#atualização)
 - [Painel web](#painel-web)
 - [Segurança por design](#segurança-por-design)
 - [Testes antes de produção](#testes-antes-de-produção)
@@ -31,7 +32,7 @@ Gerador de servidor e peers WireGuard para Linux com systemd. Um único script B
 | Sistema | Linux com systemd (sem systemd funciona, mas o boot fica por sua conta) |
 | Kernel | 5.6 ou superior já traz o módulo `wireguard` |
 | Pacotes | `wireguard-tools`, `nftables`, `iproute2` (inclui `ip` e `ss`), `util-linux` (inclui `flock`) |
-| Opcional | `qrencode`, para exportar QR code |
+| Opcional | `qrencode`, para exportar QR code; `curl` e `minisign`, para o `update` |
 | Privilégio | root em todos os comandos, exceto `help` e `version` |
 | Rede | Uma porta UDP alcançável da internet (veja [Portas](#portas)) |
 
@@ -44,7 +45,7 @@ sudo wg-server-manager install      # instala as dependências conforme a distro
 wg-server-manager version
 ```
 
-O `install -m 750` deixa o script executável só para root e para o grupo dono do arquivo. Para atualizar, repita as duas primeiras linhas: o estado em `/etc/wireguard/wgm/` continua válido.
+O `install -m 750` deixa o script executável só para root e para o grupo dono do arquivo. A partir da 1.5.0, atualize com `wg-server-manager update` (veja [Atualização](#atualização)); o estado em `/etc/wireguard/wgm/` continua válido entre versões.
 
 ## Uso rápido
 
@@ -173,6 +174,9 @@ O script recusa porta UDP repetida entre interfaces e qualquer sobreposição en
 | `peer wipe-key NOME` | Apaga (shred) a chave privada do peer no servidor |
 | `peer del NOME [-y]` | Remove peer, chaves e rotas |
 | `server set [-e] [-d] [-l] [-n] [--isolate yes\|no] [-k]` | Altera endpoint, DNS, redes, NAT, isolamento e keepalive |
+| `server del [-y]` | Remove o servidor (túnel) e todos os peers, com backup antes |
+| `backup [list]` | Backup completo (estado, script, painel) em `/etc/wireguard/wgm-backups/` |
+| `update [--check \| --status] [--version vX.Y.Z] [-y]` | Instala a release assinada, com backup antes e rollback se falhar |
 | `apply` | Regera e reaplica tudo a partir do estado |
 | `status` | Resumo, `wg show` e checagem do firewall do host |
 | `json` | Estado em JSON (sem chaves privadas), usado pelo painel web |
@@ -256,35 +260,100 @@ Cuidados:
         ├── peer.env           tipo, IP, LANs, allowed do peer
         ├── public.key, psk
         └── private.key        só se gerada aqui; some com wipe-key
+/etc/wireguard/wgm-removidos/  backups gravados pelo server del (contêm chaves)
+/etc/wireguard/wgm-backups/    backups do comando backup e do update (contêm chaves)
 /etc/sysctl.d/99-wgm.conf      liga net.ipv4.ip_forward
 ```
 
 O `wg0.conf` é sempre regerado a partir do estado em `wgm/`. Edição manual é sobrescrita no próximo `peer add`, `server set` ou `apply`.
 
-**Backup:** a pasta contém chaves privadas. Guarde cifrado e com acesso restrito.
+**Backup:**
 
 ```bash
-sudo tar -C /etc -czf wireguard-$(date +%F).tar.gz wireguard
+sudo wg-server-manager backup         # cria /etc/wireguard/wgm-backups/wgm-<data>.tar.gz (600)
+sudo wg-server-manager backup list    # lista, do mais recente para o mais antigo
 ```
 
-**Restauração em outro servidor:** instale o script e as dependências, extraia a pasta e regere:
+O arquivo leva o estado e as configs de todas as interfaces, o `99-wgm.conf`, o próprio script, o painel, a config do painel (com o hash da senha) e as units. Ficam os 10 mais recentes (mude com a variável `WGM_BACKUP_KEEP`). No painel, o botão fica na tela **Sistema**. O backup **não** é oferecido para download pelo navegador porque contém todas as chaves privadas: copie por SSH e guarde cifrado.
 
 ```bash
-sudo tar -C /etc -xzf wireguard-AAAA-MM-DD.tar.gz
-sudo wg-server-manager apply
-sudo systemctl enable --now wg-quick@wg0
+scp root@SERVIDOR:/etc/wireguard/wgm-backups/wgm-AAAAMMDD-HHMMSS.tar.gz .
 ```
+
+**Restaurar um backup no mesmo servidor:**
+
+```bash
+sudo systemctl stop wgm-panel.service 2>/dev/null || true
+sudo tar -C / -xzf /etc/wireguard/wgm-backups/wgm-AAAAMMDD-HHMMSS.tar.gz
+sudo systemctl daemon-reload
+for i in $(ls /etc/wireguard/wgm); do sudo wg-server-manager -i "$i" apply; sudo systemctl restart "wg-quick@$i"; done
+```
+
+**Restauração em outro servidor:** instale as dependências (`wg-server-manager install`), extraia o mesmo backup com `tar -C / -xzf` e, para cada interface, rode `apply` e `systemctl enable --now wg-quick@<iface>`.
 
 Se o IP público mudou, ajuste com `server set -e` e reexporte as configs dos peers.
 
-**Remoção de uma interface:** faça o backup antes, porque não tem volta.
+### Remover um servidor (túnel)
 
 ```bash
-sudo systemctl disable --now wg-quick@wg0     # derruba a interface e remove a tabela wgm_wg0
-sudo rm -r /etc/wireguard/wg0.conf /etc/wireguard/wgm/wg0
+sudo wg-server-manager -i wg0 server del       # pede para digitar o nome da interface
+sudo wg-server-manager -i wg0 server del -y    # sem pergunta, para automação
 ```
 
-Apague `/etc/sysctl.d/99-wgm.conf` só se nenhuma outra interface ou serviço do host depende de `ip_forward`.
+Também está no menu (opção 11) e no painel (tela Servidor, seção "Remover servidor"). O comando:
+
+1. grava backup completo em `/etc/wireguard/wgm-removidos/<iface>-<data>.tar.gz`, com permissão 600;
+2. derruba e desabilita o `wg-quick@<iface>` e garante a remoção da tabela `wgm_<iface>`;
+3. apaga as chaves com `shred`, depois a pasta de estado e o `<iface>.conf`;
+4. libera a porta UDP para outro `init`.
+
+O que ele **não** remove:
+
+- regras que você criou no firewall do host para a porta e a interface (o script avisa quais revisar);
+- o `/etc/sysctl.d/99-wgm.conf`, porque outras interfaces ou o Docker podem depender do `ip_forward`;
+- o próprio backup. Ele contém chaves privadas: apague quando não precisar mais.
+
+Para desfazer, extraia o backup e regere:
+
+```bash
+sudo tar -C /etc/wireguard -xzf /etc/wireguard/wgm-removidos/wg0-AAAAMMDD-HHMMSS.tar.gz
+sudo wg-server-manager -i wg0 apply
+sudo systemctl enable --now wg-quick@wg0
+```
+
+## Atualização
+
+```bash
+sudo wg-server-manager update --check     # compara a instalada com a última release
+sudo wg-server-manager update             # pergunta, faz backup e instala
+sudo wg-server-manager update --status    # resultado da última atualização
+```
+
+No painel: tela **Sistema**, botões "Verificar atualização" e "Atualizar agora".
+
+O que acontece, nesta ordem:
+
+1. Consulta a última release publicada (tag `vX.Y.Z`). Commit solto no `main` nunca é instalado.
+2. Baixa o script, o painel, o `SHA256SUMS` e a assinatura `SHA256SUMS.minisig`, só por HTTPS.
+3. Confere a assinatura com a chave pública **embutida no script instalado**. O comentário assinado precisa dizer exatamente `wg-server-manager vX.Y.Z`, então a assinatura de uma versão não serve para outra.
+4. Confere o SHA256 dos arquivos, a sintaxe do script e do painel e a versão escrita dentro do script.
+5. Faz backup completo.
+6. Troca os arquivos de forma atômica, guardando a versão anterior em `wg-server-manager.prev` e `wgm-panel.py.prev`.
+7. Testa a versão nova. Se ela não responder, volta a anterior sozinha.
+8. Reinicia o painel, se ele estiver aberto. Os túneis não caem: o script não é carregado pelo WireGuard.
+
+Recusas: assinatura de outra chave, assinatura de outra versão, arquivo adulterado e versão mais antiga que a instalada (para voltar de propósito, use `--version vX.Y.Z --allow-downgrade`).
+
+**Por que assinatura e não só checksum:** o checksum fica no mesmo lugar dos arquivos, então quem invadir a conta do GitHub troca os dois. A chave privada de assinatura fica fora do GitHub, com quem publica. Sem ela, uma release adulterada é recusada em todos os servidores.
+
+**Voltar para a versão anterior:**
+
+```bash
+sudo mv -f /usr/local/sbin/wg-server-manager.prev /usr/local/sbin/wg-server-manager
+sudo mv -f /usr/local/lib/wgm-panel/wgm-panel.py.prev /usr/local/lib/wgm-panel/wgm-panel.py
+```
+
+Quem publica releases segue o [`docs/RELEASE.md`](docs/RELEASE.md).
 
 ## Painel web
 
@@ -306,6 +375,9 @@ Sobe sob demanda pelo systemd (cerca de 25 MB só enquanto aberto), escuta em `1
 - NAT de saída desligado e isolamento entre peers ligado por padrão: a VPN não vira saída de internet nem ponte entre clientes sem decisão explícita.
 - Porta validada contra outras interfaces e contra qualquer socket UDP já aberto no host.
 - `flock` impede duas alterações simultâneas na mesma interface.
+- `server del` grava backup completo (600) antes de apagar e só remove o estado depois de confirmar que a interface caiu.
+- `update` só aceita release assinada com a chave minisign embutida no script; faz backup, troca atômica e rollback. Roda no `wgm-update.service`, fora do sandbox do painel.
+- Backups com chaves privadas nunca são servidos pelo painel.
 - Firewall do host nunca é alterado; nada de `flush ruleset`.
 
 Vulnerabilidade? Siga o [SECURITY.md](SECURITY.md), não abra issue pública.
