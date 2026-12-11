@@ -44,14 +44,25 @@ jobs:
           set -eu
           export WG_DIR=$(mktemp -d)
           S="sudo -E ./wg-server-manager.sh"
+          # Com set -e, '! comando' nunca derruba o job. Recusa esperada passa por aqui.
+          deve_falhar() { if "$@"; then echo "ERRO: deveria ter recusado: $*"; exit 1; fi; }
           $S -i wgci init -a 10.99.0.1/24 -p 51820 -e vpn.exemplo.com.br
           $S -i wgci peer add SITE-A -t site -L 10.30.0.0/24
           $S -i wgci peer add NOTE-B
           # Deve recusar: LAN sobreposta, porta repetida, rede de tunel sobreposta
-          ! $S -i wgci peer add SITE-C -t site -L 10.30.0.128/25
-          ! $S -i wgci2 init -a 10.98.0.1/24 -p 51820 -e vpn.exemplo.com.br
-          ! $S -i wgci3 init -a 10.99.0.1/16 -p 51830 -e vpn.exemplo.com.br
+          deve_falhar $S -i wgci peer add SITE-C -t site -L 10.30.0.128/25
+          deve_falhar $S -i wgci2 init -a 10.98.0.1/24 -p 51820 -e vpn.exemplo.com.br
+          deve_falhar $S -i wgci3 init -a 10.99.0.1/16 -p 51830 -e vpn.exemplo.com.br
+          # Portas: invalidas, zero a esquerda normalizado, porta ocupada por outro processo
+          deve_falhar $S -i wgci4 init -a 10.97.0.1/24 -p 0 -e vpn.exemplo.com.br
+          deve_falhar $S -i wgci4 init -a 10.97.0.1/24 -p 65536 -e vpn.exemplo.com.br
+          $S -i wgci4 init -a 10.97.0.1/24 -p 01830 -e vpn.exemplo.com.br
+          sudo grep -qx 'ListenPort = 1830' "$WG_DIR/wgci4.conf"
+          deve_falhar $S -i wgci5 init -a 10.96.0.1/24 -p 1830 -e vpn.exemplo.com.br
+          python3 -c 'import socket,time;s=socket.socket(2,2);s.bind(("0.0.0.0",51899));time.sleep(30)' &
+          sleep 1
+          deve_falhar $S -i wgci6 init -a 10.95.0.1/24 -p 51899 -e vpn.exemplo.com.br
           # json valido e sem segredos
           $S -i wgci json | python3 -m json.tool > /dev/null
-          ! $S -i wgci json | grep -qiE 'privatekey|presharedkey'
+          if $S -i wgci json | grep -qiE 'privatekey|presharedkey'; then echo "ERRO: segredo no json"; exit 1; fi
           $S -i wgci peer del NOTE-B -y
