@@ -2,6 +2,21 @@
 
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.3.2] - 2026-12-11
+
+### Corrigido
+- Porta com zero à esquerda (`-p 01820`) era gravada como texto e escapava da checagem de porta repetida entre interfaces (`01820` diferente de `1820`). Agora a porta é normalizada antes de gravar.
+- `init` aceitava porta UDP já usada por outro processo do host (WireGuard criado fora do script, OpenVPN, DNS). Agora recusa e mostra o comando `ss` para identificar quem usa.
+- Checagem do firewall do host dava a porta como liberada por engano: com nftables, a porta `5182` casava com regra de `51820`; com iptables, regra TCP na mesma porta contava como liberação UDP.
+- Checagem do iptables passa a reconhecer `-m multiport --dports`.
+
+### Adicionado
+- Aviso quando a porta do endpoint (`-e host:porta`) difere da porta de escuta, caso que só funciona com redirecionamento na borda.
+
+### CI
+- Testes de recusa usavam `! comando`, que o `set -e` ignora: uma recusa que deixasse de acontecer não derrubava o job. Trocado por função `deve_falhar`.
+- Novos testes de porta: 0, 65536, zero à esquerda e porta ocupada.
+
 ## [1.3.1] - 2026-11-07
 
 ### Corrigido

@@ -4,7 +4,7 @@
 #  Gerador de servidor e peers WireGuard para Debian e demais distros Linux
 #  com systemd (Ubuntu, RHEL/Rocky/Alma/Fedora, Arch, openSUSE).
 #
-#  EdenCore / Sagarys  |  Licenca MIT  |  v1.3.1
+#  EdenCore / Sagarys  |  Licenca MIT  |  v1.3.2
 #
 #  Seguranca por Design
 #  - umask 077: chaves, estado e <iface>.conf nascem 600; pastas 700.
@@ -26,7 +26,7 @@ set -Eeuo pipefail
 umask 077
 shopt -s nullglob
 
-readonly VERSION="1.3.1"
+readonly VERSION="1.3.2"
 readonly PROG=${0##*/}
 WG_DIR=${WG_DIR:-/etc/wireguard}
 IFACE=${WGM_IFACE:-wg0}
@@ -74,6 +74,11 @@ iface_up()    { ip link show dev "$IFACE" >/dev/null 2>&1; }
 valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]; }
 valid_key()  { [[ $1 =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$ ]]; }
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+# Forma canonica (sem zero a esquerda): "01820" e "1820" sao a mesma porta e precisam
+# comparar igual na checagem entre interfaces e no firewall do host.
+norm_port()  { valid_port "$1" || return 1; echo "$((10#$1))"; }
+# Algum socket UDP ja escuta na porta (outro wg fora do script, OpenVPN, DNS...)?
+udp_port_busy() { command -v ss >/dev/null 2>&1 && [[ -n $(ss -Hlun "sport = :$1" 2>/dev/null) ]]; }
 
 is_ip() {
   [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
@@ -151,7 +156,11 @@ norm_endpoint() {
   local ep=$1 port=$2 host p
   if [[ $ep == *:* ]]; then host=${ep%:*} p=${ep##*:}; else host=$ep p=$port; fi
   [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] || die "Endpoint invalido: '$ep' (IPv4 ou nome DNS)."
-  valid_port "$p" || die "Porta invalida no endpoint: $p"
+  p=$(norm_port "$p") || die "Porta invalida no endpoint: $p"
+  # Porta publica diferente da de escuta so funciona com redirecionamento (DNAT) na borda.
+  if [[ $p != "$((10#$port))" ]]; then
+    warn "Endpoint usa a porta $p/udp e o servidor escuta em $((10#$port))/udp. Correto so se a borda redireciona $p -> $((10#$port))."
+  fi
   echo "$host:$p"
 }
 detect_ip() {
@@ -524,8 +533,10 @@ check_host_fw() {
     fi
   done < <(nft list ruleset 2>&1 >/dev/null || true)
   ipt=$(iptables -S 2>/dev/null) || true
-  if grep -Eq "udp dport ($S_PORT|\{[^}]*\<$S_PORT\>[^}]*\})[^#]* accept" <<<"$rs" \
-     || grep -Eq -- "--dport $S_PORT( .*)? -j ACCEPT" <<<"$ipt"; then
+  # \> e a virgula delimitam a porta: 5182 nao pode casar com regra de 51820.
+  # No iptables exige -p udp (regra TCP na mesma porta nao libera o tunel) e aceita multiport.
+  if grep -Eq "udp dport ($S_PORT\>|\{[^}]*\<$S_PORT\>[^}]*\})[^#]* accept" <<<"$rs" \
+     || grep -Eq -- "-p udp .*--dports? ([0-9:,]*,)?$S_PORT(,[0-9:,]*)?( .*)? -j ACCEPT" <<<"$ipt"; then
     port_ok=1
   fi
   if grep -Eq "iifname \"$IFACE\"[^#]* accept" <<<"$rs" \
@@ -680,16 +691,20 @@ cmd_init() {
   S_NET=$(cidr_norm "$addr"); S_IP=${addr%/*}
   local s e i; read -r s e < <(cidr_range "$S_NET"); i=$(ip2int "$S_IP")
   (( i > s && i < e )) || die "Use um IP de host em $S_NET, nao o endereco de rede ou broadcast."
-  valid_port "$port" || die "Porta invalida: $port"
+  port=$(norm_port "$port") || die "Porta invalida: $port (use 1 a 65535)."
   check_cross_iface 0 "$S_NET"
-  local senv_other
+  local senv_other p_other
   for senv_other in "$WG_DIR"/wgm/*/server.env; do
     [[ $senv_other == "$SENV" ]] && continue
-    if [[ $(kv_get "$senv_other" S_PORT) == "$port" ]]; then
+    p_other=$(kv_get "$senv_other" S_PORT)
+    if [[ $p_other =~ ^[0-9]{1,5}$ ]] && (( 10#$p_other == port )); then
       senv_other=${senv_other%/server.env}
       die "Porta $port/udp ja usada pela interface ${senv_other##*/}. Use -p com outra porta."
     fi
   done
+  if udp_port_busy "$port"; then
+    die "Porta $port/udp ja esta em uso neste host. Veja quem usa: ss -lunp 'sport = :$port'. Use -p com outra porta."
+  fi
   [[ $mtu =~ ^[0-9]+$ ]] && (( mtu >= 1280 && mtu <= 1500 )) || die "MTU deve ficar entre 1280 e 1500."
   [[ $ka =~ ^[0-9]{1,5}$ ]] || die "Keepalive invalido: $ka"
   if [[ -z $endpoint ]]; then
