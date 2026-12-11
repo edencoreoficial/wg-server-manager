@@ -4,7 +4,7 @@
 #  Gerador de servidor e peers WireGuard para Debian e demais distros Linux
 #  com systemd (Ubuntu, RHEL/Rocky/Alma/Fedora, Arch, openSUSE).
 #
-#  EdenCore / Sagarys  |  Licenca MIT  |  v1.3.2
+#  EdenCore / Sagarys  |  Licenca MIT  |  v1.4.0
 #
 #  Seguranca por Design
 #  - umask 077: chaves, estado e <iface>.conf nascem 600; pastas 700.
@@ -26,7 +26,7 @@ set -Eeuo pipefail
 umask 077
 shopt -s nullglob
 
-readonly VERSION="1.3.2"
+readonly VERSION="1.4.0"
 readonly PROG=${0##*/}
 WG_DIR=${WG_DIR:-/etc/wireguard}
 IFACE=${WGM_IFACE:-wg0}
@@ -952,6 +952,56 @@ cmd_server_set() {
   fi
 }
 
+# Remove o servidor da interface. Antes de apagar, grava backup completo (chaves incluidas)
+# em $WG_DIR/wgm-removidos/, que fica dentro de /etc/wireguard porque o painel roda com
+# ProtectSystem=strict e so escreve ali. Restaurar = extrair o backup e rodar apply.
+cmd_server_del() {
+  load_server
+  local a npeers stamp bdir bfile f items=()
+  while (($#)); do
+    case $1 in
+      -y|--yes) ASSUME_YES=1; shift ;;
+      *) die "Opcao desconhecida para server del: $1" ;;
+    esac
+  done
+  npeers=$(peer_names | wc -l)
+  if ((! ASSUME_YES)); then
+    warn "Remove $IFACE ($S_NET, $S_PORT/udp) e $npeers peer(s). Quem esta conectado cai na hora."
+    read -rp "Digite o nome da interface para confirmar: " a || a=''
+    [[ $a == "$IFACE" ]] || { info "Cancelado."; return 0; }
+  fi
+
+  stamp=$(date +%Y%m%d-%H%M%S)
+  bdir="$WG_DIR/wgm-removidos"
+  bfile="$bdir/$IFACE-$stamp.tar.gz"
+  mkdir -p "$bdir"
+  chmod 700 "$bdir"
+  [[ -f $CONF ]] && items+=("$IFACE.conf")
+  items+=("wgm/$IFACE")
+  tar -C "$WG_DIR" --exclude="wgm/$IFACE/.lock" -czf "$bfile" "${items[@]}" \
+    || die "Falha no backup; nada foi removido."
+  chmod 600 "$bfile"
+
+  if has_systemd; then systemctl disable --now "wg-quick@$IFACE" >/dev/null 2>&1 || true; fi
+  if iface_up; then wg-quick down "$CONF" >/dev/null 2>&1 || ip link del dev "$IFACE" 2>/dev/null || true; fi
+  if iface_up; then die "Nao consegui derrubar $IFACE. Nada foi apagado; backup em $bfile."; fi
+  # O PostDown ja remove a tabela; isto cobre interface que estava parada com a tabela carregada.
+  if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then nft delete table inet "$NFT_TABLE" || true; fi
+
+  while IFS= read -r -d '' f; do secure_rm "$f"; done \
+    < <(find "$STATE" -type f \( -name '*.key' -o -name psk \) -print0)
+  rm -rf -- "$STATE"
+  rm -f -- "$CONF"
+
+  ok "Servidor $IFACE removido ($npeers peer(s)). Porta $S_PORT/udp liberada."
+  info "Backup com chaves privadas, apague quando nao precisar mais: $bfile"
+  info "Restaurar: tar -C $WG_DIR -xzf $bfile && $PROG -i $IFACE apply && systemctl enable --now wg-quick@$IFACE"
+  info "Regras que voce criou no firewall do host para $S_PORT/udp e $IFACE continuam la. Remova se nao forem mais usadas."
+  if [[ -z $(compgen -G "$WG_DIR/wgm/*/server.env" || true) ]]; then
+    info "Nenhuma interface restante. /etc/sysctl.d/99-wgm.conf (ip_forward) foi mantido: apague se nada mais roteia neste host."
+  fi
+}
+
 cmd_status() {
   load_server
   printf '%sInterface %s%s | rede %s | endpoint %s | NAT %s | isolamento %s\n' \
@@ -1111,7 +1161,8 @@ menu() {
    3) Adicionar peer                   8) Alterar servidor (endpoint, DNS, redes, NAT)
    4) Listar peers                     9) Status do tunel
    5) Exportar config do peer         10) Regerar e aplicar config
-   i) Trocar interface                 0) Sair
+   i) Trocar interface                11) Remover servidor (tunel)
+                                       0) Sair
 EOF
     read -rp "Opcao: " op || exit 0
     case $op in
@@ -1125,6 +1176,7 @@ EOF
       8)  run with_lock menu_server ;;
       9)  run cmd_status ;;
       10) run with_lock cmd_apply ;;
+      11) run with_lock cmd_server_del ;;
       i|I)
         read -rp "Interface: " new || true
         if [[ $new =~ ^[a-z][a-z0-9_-]{0,14}$ ]]; then IFACE=$new; set_paths; else warn "Nome invalido."; fi ;;
@@ -1152,6 +1204,7 @@ Uso: $PROG [-i IFACE] [comando]        (sem comando abre o menu)
   peer del NOME [-y]
   server set [-e endpoint] [-d dns|none] [-l redes|none] [-n iface|none]
              [--isolate yes|no] [-k keepalive]
+  server del [-y]                      remove o servidor e os peers (backup antes)
   apply | status | json | version      (json: estado para o painel web, sem chaves privadas)
 
   -L  AllowedIPs no SERVIDOR: redes que ficam atras do peer (LAN do site).
@@ -1195,8 +1248,14 @@ main() {
         *) usage; exit 1 ;;
       esac ;;
     server)
-      [[ ${1:-} == set ]] || { usage; exit 1; }
-      shift; require_root; with_lock cmd_server_set "$@" ;;
+      sub=${1:-}
+      (($#)) && shift
+      require_root
+      case $sub in
+        set)     with_lock cmd_server_set "$@" ;;
+        del|rm)  with_lock cmd_server_del "$@" ;;
+        *) usage; exit 1 ;;
+      esac ;;
     apply)   require_root; with_lock cmd_apply ;;
     status)  require_root; cmd_status ;;
     json)    require_root; cmd_json ;;

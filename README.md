@@ -5,7 +5,7 @@ Gerador de servidor e peers WireGuard para Linux com systemd. Um único script B
 - Testado em Debian (bash 5, wireguard-tools, nftables).
 - Suporta também Ubuntu, RHEL, Rocky, Alma, Fedora, Arch e openSUSE.
 - Somente IPv4 nesta versão.
-- Versão atual: **1.3.2** (veja o [CHANGELOG](CHANGELOG.md)).
+- Versão atual: **1.4.0** (veja o [CHANGELOG](CHANGELOG.md)).
 
 ## Sumário
 
@@ -173,6 +173,7 @@ O script recusa porta UDP repetida entre interfaces e qualquer sobreposição en
 | `peer wipe-key NOME` | Apaga (shred) a chave privada do peer no servidor |
 | `peer del NOME [-y]` | Remove peer, chaves e rotas |
 | `server set [-e] [-d] [-l] [-n] [--isolate yes\|no] [-k]` | Altera endpoint, DNS, redes, NAT, isolamento e keepalive |
+| `server del [-y]` | Remove o servidor (túnel) e todos os peers, com backup antes |
 | `apply` | Regera e reaplica tudo a partir do estado |
 | `status` | Resumo, `wg show` e checagem do firewall do host |
 | `json` | Estado em JSON (sem chaves privadas), usado pelo painel web |
@@ -256,6 +257,7 @@ Cuidados:
         ├── peer.env           tipo, IP, LANs, allowed do peer
         ├── public.key, psk
         └── private.key        só se gerada aqui; some com wipe-key
+/etc/wireguard/wgm-removidos/  backups gravados pelo server del (contêm chaves)
 /etc/sysctl.d/99-wgm.conf      liga net.ipv4.ip_forward
 ```
 
@@ -277,14 +279,33 @@ sudo systemctl enable --now wg-quick@wg0
 
 Se o IP público mudou, ajuste com `server set -e` e reexporte as configs dos peers.
 
-**Remoção de uma interface:** faça o backup antes, porque não tem volta.
+### Remover um servidor (túnel)
 
 ```bash
-sudo systemctl disable --now wg-quick@wg0     # derruba a interface e remove a tabela wgm_wg0
-sudo rm -r /etc/wireguard/wg0.conf /etc/wireguard/wgm/wg0
+sudo wg-server-manager -i wg0 server del       # pede para digitar o nome da interface
+sudo wg-server-manager -i wg0 server del -y    # sem pergunta, para automação
 ```
 
-Apague `/etc/sysctl.d/99-wgm.conf` só se nenhuma outra interface ou serviço do host depende de `ip_forward`.
+Também está no menu (opção 11) e no painel (tela Servidor, seção "Remover servidor"). O comando:
+
+1. grava backup completo em `/etc/wireguard/wgm-removidos/<iface>-<data>.tar.gz`, com permissão 600;
+2. derruba e desabilita o `wg-quick@<iface>` e garante a remoção da tabela `wgm_<iface>`;
+3. apaga as chaves com `shred`, depois a pasta de estado e o `<iface>.conf`;
+4. libera a porta UDP para outro `init`.
+
+O que ele **não** remove:
+
+- regras que você criou no firewall do host para a porta e a interface (o script avisa quais revisar);
+- o `/etc/sysctl.d/99-wgm.conf`, porque outras interfaces ou o Docker podem depender do `ip_forward`;
+- o próprio backup. Ele contém chaves privadas: apague quando não precisar mais.
+
+Para desfazer, extraia o backup e regere:
+
+```bash
+sudo tar -C /etc/wireguard -xzf /etc/wireguard/wgm-removidos/wg0-AAAAMMDD-HHMMSS.tar.gz
+sudo wg-server-manager -i wg0 apply
+sudo systemctl enable --now wg-quick@wg0
+```
 
 ## Painel web
 
@@ -306,6 +327,7 @@ Sobe sob demanda pelo systemd (cerca de 25 MB só enquanto aberto), escuta em `1
 - NAT de saída desligado e isolamento entre peers ligado por padrão: a VPN não vira saída de internet nem ponte entre clientes sem decisão explícita.
 - Porta validada contra outras interfaces e contra qualquer socket UDP já aberto no host.
 - `flock` impede duas alterações simultâneas na mesma interface.
+- `server del` grava backup completo (600) antes de apagar e só remove o estado depois de confirmar que a interface caiu.
 - Firewall do host nunca é alterado; nada de `flush ruleset`.
 
 Vulnerabilidade? Siga o [SECURITY.md](SECURITY.md), não abra issue pública.

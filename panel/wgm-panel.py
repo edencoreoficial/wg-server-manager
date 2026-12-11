@@ -795,10 +795,16 @@ class Handler(BaseHTTPRequestHandler):
             '<h2>Manutenção</h2><form method="post" action="{apply}" class="box">{csrf}<input type="hidden" name="i" value="{i}">'
             '<p>Regera a config a partir do estado e reaplica sem derrubar o túnel.</p><button class="btn">Regerar e aplicar</button></form>'
             '<h2>Diagnóstico</h2><pre class="mono">{diag}</pre>'
+            '<h2>Remover servidor</h2><form method="post" action="{dele}" class="box">{csrf}<input type="hidden" name="i" value="{i}">'
+            '<p>Derruba o túnel {i} e remove o servidor e todos os peers. Quem está conectado cai na hora. '
+            'Antes de apagar, o script grava um backup com as chaves em /etc/wireguard/wgm-removidos/.</p>'
+            '<div class="grid"><div><label>Digite {i} para confirmar</label>'
+            '<input name="confirm" required autocomplete="off" spellcheck="false"></div></div>'
+            '<div class="actions"><button class="btn danger">Remover servidor</button></div></form>'
             '<div class="actions"><a class="btn ghost" href="{new}">Criar outra interface</a></div>').format(
                 i=esc(iface), info=info, act=esc(u("/server/set")), csrf=self.csrf_input(), ep=esc(s["endpoint"]),
                 lans=esc(s["lans"]), dns=esc(s["dns"]), nat=esc(s["nat_if"]), iso=sel(s["isolate"]),
-                ka=esc(s["keepalive"]), apply=esc(u("/server/apply")), diag=esc(diag.strip()),
+                ka=esc(s["keepalive"]), apply=esc(u("/server/apply")), dele=esc(u("/server/delete")), diag=esc(diag.strip()),
                 new=esc(u("/server", new="1")))
         self.send_html(self.page("Servidor", body, iface, msgs))
 
@@ -839,6 +845,17 @@ class Handler(BaseHTTPRequestHandler):
         self.flash(parse_msgs(out) or [["ok" if rc == 0 else "err", "Aplicado." if rc == 0 else "Falhou."]])
         self.redirect(u("/server", i=iface))
 
+    def server_delete_post(self):
+        iface = self.iface_param(self.form)
+        # Confirmacao digitada: o nome exato da interface, como no CLI
+        if self.form.get("confirm", "") != iface:
+            self.flash([["warn", "Digite o nome exato da interface para remover."]])
+            return self.redirect(u("/server", i=iface))
+        rc, out, _ = run_mgr(iface, "server", "del", "-y", timeout=120)
+        self.audit("server_del", iface=iface, rc=rc)
+        self.flash(parse_msgs(out) or [["ok" if rc == 0 else "err", "Removido." if rc == 0 else "Falhou."]])
+        self.redirect(u("/") if rc == 0 else u("/server", i=iface))
+
 
 ROUTES = {
     ("GET", "/"): Handler.dashboard,
@@ -853,6 +870,7 @@ ROUTES = {
     ("POST", "/server/init"): Handler.server_init_post,
     ("POST", "/server/set"): Handler.server_set_post,
     ("POST", "/server/apply"): Handler.server_apply_post,
+    ("POST", "/server/delete"): Handler.server_delete_post,
     ("POST", "/logout"): Handler.logout,
 }
 

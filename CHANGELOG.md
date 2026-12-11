@@ -2,6 +2,17 @@
 
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.4.0] - 2026-12-11
+
+### Adicionado
+- `server del [-y]`: remove o servidor (túnel) e todos os peers. Sem `-y`, pede o nome da interface como confirmação. Antes de apagar, grava backup completo em `/etc/wireguard/wgm-removidos/<iface>-<data>.tar.gz` (600), derruba e desabilita o `wg-quick@<iface>`, garante a remoção da tabela `wgm_<iface>`, apaga as chaves com `shred` e libera a porta UDP.
+- Menu: opção 11, "Remover servidor (túnel)".
+- Painel: seção "Remover servidor" na tela Servidor, com confirmação digitando o nome da interface e auditoria `server_del`.
+
+### Segurança
+- O backup fica dentro de `/etc/wireguard` (pasta 700) porque o painel roda com `ProtectSystem=strict` e `ProtectHome=yes`. Ele contém chaves privadas: apague quando não precisar mais.
+- O firewall do host continua intocado: regras criadas à mão para a porta e a interface removidas são apontadas, não apagadas.
+
 ## [1.3.2] - 2026-12-11
 
 ### Corrigido

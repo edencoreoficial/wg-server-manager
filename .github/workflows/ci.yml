@@ -65,4 +65,15 @@ jobs:
           # json valido e sem segredos
           $S -i wgci json | python3 -m json.tool > /dev/null
           if $S -i wgci json | grep -qiE 'privatekey|presharedkey'; then echo "ERRO: segredo no json"; exit 1; fi
+          # server del: confirmacao errada cancela; -y remove, guarda backup e libera a porta
+          echo errado | $S -i wgci4 server del
+          sudo test -f "$WG_DIR/wgm/wgci4/server.env"
+          $S -i wgci4 server del -y
+          sudo test ! -e "$WG_DIR/wgm/wgci4"
+          sudo test ! -e "$WG_DIR/wgci4.conf"
+          sudo sh -c 'ls "$1"/wgm-removidos/wgci4-*.tar.gz' _ "$WG_DIR"
+          if ip link show dev wgci4 >/dev/null 2>&1; then echo "ERRO: interface continua de pe"; exit 1; fi
+          if sudo nft list table inet wgm_wgci4 >/dev/null 2>&1; then echo "ERRO: tabela nft ficou"; exit 1; fi
+          $S -i wgci5 init -a 10.96.0.1/24 -p 1830 -e vpn.exemplo.com.br
+          deve_falhar $S -i naoexiste server del -y
           $S -i wgci peer del NOTE-B -y

@@ -80,7 +80,7 @@ O tráfego do container para o IP do host passa pela chain `input` do host, não
 | Painel | Interface ativa ou parada, serviço, peers online, tabela de peers com estado, handshake, tráfego e origem real |
 | Novo peer | Nome, tipo (client ou site), redes atrás do peer, o que o peer manda pelo túnel, IP opcional, chave pública opcional, PSK |
 | Peer | Detalhes, AllowedIPs dos dois lados, baixar `.conf` ou `.rsc`, QR code, alterar allowed address, apagar chave privada, remover |
-| Servidor | Criar o servidor, alterar endpoint, DNS, redes, NAT e isolamento, regerar e aplicar, diagnóstico (inclui avisos de firewall do host) |
+| Servidor | Criar o servidor, alterar endpoint, DNS, redes, NAT e isolamento, regerar e aplicar, diagnóstico (inclui avisos de firewall do host), remover o servidor com confirmação digitada e backup automático |
 
 Configuração com chave privada fica recolhida e só aparece por clique.
 
@@ -97,7 +97,7 @@ Configuração com chave privada fica recolhida e só aparece por clique.
   ```bash
   journalctl -u wgm-panel -g AUDIT
   ```
-  As ações registradas: `login_ok`, `login_falhou`, `login_bloqueado`, `csrf_rejeitado`, `peer_add`, `peer_allowed`, `peer_download`, `peer_wipe_key`, `peer_del`, `server_init`, `server_set`, `server_apply`. Bom insumo para regra no Wazuh (T1110 brute force, T1552.004 download de chave privada).
+  As ações registradas: `login_ok`, `login_falhou`, `login_bloqueado`, `csrf_rejeitado`, `peer_add`, `peer_allowed`, `peer_download`, `peer_wipe_key`, `peer_del`, `server_init`, `server_set`, `server_apply`, `server_del`. Bom insumo para regra no Wazuh (T1110 brute force, T1552.004 download de chave privada).
 
 ## Testes obrigatórios antes de produção
 
