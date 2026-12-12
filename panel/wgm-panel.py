@@ -35,7 +35,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-VERSION = "1.1.2"
+VERSION = "1.2.0"
 CONF_PATH = os.environ.get("WGM_PANEL_CONF", "/etc/wgm-panel/panel.conf")
 DEFAULTS = {
     "manager": "/usr/local/sbin/wg-server-manager",
@@ -221,6 +221,11 @@ def qr_data_uri(text):
 # ---------------------------------------------------------------- helpers ----
 def esc(s):
     return html.escape("" if s is None else str(s), quote=True)
+
+
+def yn_options(val):
+    """Opcoes yes/no de um <select>, com a atual marcada."""
+    return "".join('<option{}>{}</option>'.format(" selected" if val == o else "", o) for o in ("yes", "no"))
 
 
 def u(path, **q):
@@ -778,7 +783,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_html(self.page("Servidor", "<h1>Servidor</h1>", iface, smsgs))
         if not st["exists"]:
             v = {"i": iface or "wg0", "addr": "10.99.0.1/24", "port": "51820", "ep": "", "dns": "", "lans": "",
-                 "nat": "none", "isolate": "1", "mtu": "1420", "ka": "25"}
+                 "nat": "none", "isolate": "1", "blockpriv": "yes", "mtu": "1420", "ka": "25"}
             if values:
                 v.update(values)
             body = (
@@ -794,18 +799,22 @@ class Handler(BaseHTTPRequestHandler):
                 '<div><label>DNS para peers client</label><input name="dns" value="{dns}" placeholder="vazio = nenhum"></div>'
                 '<div><label>Interface para NAT de internet</label><input name="nat" value="{nat}">'
                 '<div class="help">none = a VPN não vira saída de internet.</div></div>'
+                '<div><label>Bloquear destinos privados</label><select name="blockpriv">{bp}</select>'
+                '<div class="help">Barra redes privadas e metadata de provedor, exceto as que você declarar. Recomendado com NAT.</div></div>'
                 '<div><label>MTU</label><input name="mtu" value="{mtu}"></div>'
                 '<div><label>Keepalive padrão (s)</label><input name="ka" value="{ka}"></div>'
                 '<div><label>&nbsp;</label><label class="chk"><input type="checkbox" name="isolate" value="1"{iso}> Isolar peers entre si</label></div>'
                 '</div><div class="actions"><button class="btn acc">Criar servidor</button></div></form>').format(
                     act=esc(u("/server/init")), csrf=self.csrf_input(), i=esc(v["i"]), addr=esc(v["addr"]),
                     port=esc(v["port"]), ep=esc(v["ep"]), lans=esc(v["lans"]), dns=esc(v["dns"]), nat=esc(v["nat"]),
-                    mtu=esc(v["mtu"]), ka=esc(v["ka"]), iso=" checked" if v.get("isolate") == "1" else "")
+                    mtu=esc(v["mtu"]), ka=esc(v["ka"]), iso=" checked" if v.get("isolate") == "1" else "",
+                    bp=yn_options(v.get("blockpriv", "yes")))
             return self.send_html(self.page("Servidor", body, iface or None, msgs))
         s = st["server"]
         rc, diag, _ = run_mgr(iface, "status")
         info = "".join('<div class="card"><div class="k">{}</div><div class="v mono">{}</div></div>'.format(k, esc(v)) for k, v in (
             ("Endereço", s["address"]), ("Porta", "{}/udp".format(s["port"])), ("MTU", s["mtu"]),
+            ("Bloqueio de privados", s.get("block_private", "no")),
             ("Chave pública", s["public_key"]), ("Criado em", s["created"])))
         def sel(val):
             return "".join('<option{}>{}</option>'.format(" selected" if val == o else "", o) for o in ("yes", "no"))
@@ -818,6 +827,7 @@ class Handler(BaseHTTPRequestHandler):
             '<div><label>DNS para peers client</label><input name="dns" value="{dns}" placeholder="vazio = nenhum"></div>'
             '<div><label>Interface para NAT de internet</label><input name="nat" value="{nat}"></div>'
             '<div><label>Isolar peers entre si</label><select name="isolate">{iso}</select></div>'
+            '<div><label>Bloquear destinos privados</label><select name="blockpriv">{bp}</select></div>'
             '<div><label>Keepalive padrão para novos peers (s)</label><input name="ka" value="{ka}"></div>'
             '</div><div class="help">Mudou endpoint, DNS ou redes? Reenvie a config aos peers.</div>'
             '<div class="actions"><button class="btn acc">Salvar</button></div></form>'
@@ -833,6 +843,7 @@ class Handler(BaseHTTPRequestHandler):
             '<div class="actions"><a class="btn ghost" href="{new}">Criar outra interface</a></div>').format(
                 i=esc(iface), info=info, act=esc(u("/server/set")), csrf=self.csrf_input(), ep=esc(s["endpoint"]),
                 lans=esc(s["lans"]), dns=esc(s["dns"]), nat=esc(s["nat_if"]), iso=sel(s["isolate"]),
+                bp=yn_options(s.get("block_private", "no")),
                 ka=esc(s["keepalive"]), apply=esc(u("/server/apply")), dele=esc(u("/server/delete")), diag=esc(diag.strip()),
                 new=esc(u("/server", new="1")))
         self.send_html(self.page("Servidor", body, iface, msgs))
@@ -849,6 +860,8 @@ class Handler(BaseHTTPRequestHandler):
                 args += [opt, f[key]]
         if f.get("isolate") != "1":
             args.append("--no-isolate")
+        if f.get("blockpriv") in ("yes", "no"):
+            args += ["--block-private", f["blockpriv"]]
         rc, out, _ = run_mgr(iface, *args, timeout=120)
         self.audit("server_init", iface=iface, rc=rc)
         msgs = parse_msgs(out)
@@ -862,6 +875,8 @@ class Handler(BaseHTTPRequestHandler):
         iface = self.iface_param(f)
         args = ["server", "set", "-e", f.get("ep", ""), "-d", f.get("dns") or "none", "-l", f.get("lans") or "none",
                 "-n", f.get("nat") or "none", "--isolate", f.get("isolate", "yes"), "-k", f.get("ka") or "25"]
+        if f.get("blockpriv") in ("yes", "no"):
+            args += ["--block-private", f["blockpriv"]]
         rc, out, _ = run_mgr(iface, *args)
         self.audit("server_set", iface=iface, rc=rc)
         self.flash(parse_msgs(out) or [["err", "Falhou."]])

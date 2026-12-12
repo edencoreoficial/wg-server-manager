@@ -17,6 +17,7 @@ Gerador de servidor e peers WireGuard para Linux com systemd. Um único script B
 - [Várias interfaces](#várias-interfaces)
 - [Referência de comandos](#referência-de-comandos)
 - [Firewall](#firewall)
+- [Saída de internet pela VPN](#saída-de-internet-pela-vpn)
 - [Arquivos, backup e restauração](#arquivos-backup-e-restauração)
 - [Atualização](#atualização)
 - [Painel web](#painel-web)
@@ -166,14 +167,14 @@ O script recusa porta UDP repetida entre interfaces e qualquer sobreposição en
 | Comando | Faz |
 |---|---|
 | `install` | Instala as dependências conforme a distro |
-| `init [-a] [-p] [-e] [-d] [-l] [-n] [--no-isolate] [-m] [-k]` | Cria o servidor, sobe `wg-quick@<iface>` e habilita no boot |
+| `init [-a] [-p] [-e] [-d] [-l] [-n] [--no-isolate] [--block-private yes\|no] [-m] [-k]` | Cria o servidor, sobe `wg-quick@<iface>` e habilita no boot |
 | `peer add NOME [-t client\|site] [-I ip] [-L redes] [-A auto\|full\|redes] [-k s] [--pubkey CHAVE] [--no-psk]` | Cria peer com chaves, PSK e IP livre |
 | `peer allowed NOME [-I] [-L] [-A]` | Altera IP e allowed address |
 | `peer show NOME [--qr \| --mikrotik \| -o arquivo]` | Exporta a config do peer |
 | `peer list` | Peers com LANs, último handshake e tráfego |
 | `peer wipe-key NOME` | Apaga (shred) a chave privada do peer no servidor |
 | `peer del NOME [-y]` | Remove peer, chaves e rotas |
-| `server set [-e] [-d] [-l] [-n] [--isolate yes\|no] [-k]` | Altera endpoint, DNS, redes, NAT, isolamento e keepalive |
+| `server set [-e] [-d] [-l] [-n] [--isolate yes\|no] [--block-private yes\|no] [-k]` | Altera endpoint, DNS, redes, NAT, isolamento, bloqueio de privados e keepalive |
 | `server del [-y]` | Remove o servidor (túnel) e todos os peers, com backup antes |
 | `backup [list]` | Backup completo (estado, script, painel) em `/etc/wireguard/wgm-backups/` |
 | `update [--check \| --status] [--version vX.Y.Z] [-y]` | Instala a release assinada, com backup antes e rollback se falhar |
@@ -193,6 +194,7 @@ Opções do `init`:
 | `-l` | Redes atrás do servidor, separadas por vírgula | nenhuma |
 | `-n` | Interface de saída para NAT de internet | `none` |
 | `--no-isolate` | Permite peer falar com peer | isolamento ligado |
+| `--block-private` | `yes` descarta destinos privados que você não declarou (veja [Saída de internet pela VPN](#saída-de-internet-pela-vpn)) | `yes` |
 | `-m` | MTU (1280 a 1500) | `1420` |
 | `-k` | Keepalive padrão dos peers, em segundos | `25` |
 
@@ -202,7 +204,8 @@ O script cria só a tabela `inet wgm_<iface>`, carregada no `PostUp` e removida 
 
 - descarte de pacote `invalid` vindo do túnel;
 - isolamento entre peers (padrão ligado; desligue com `--isolate no` se filiais precisarem se falar pelo hub);
-- masquerade de saída só se você definir `-n <iface>`.
+- masquerade de saída só se você definir `-n <iface>`;
+- bloqueio de destinos privados não declarados (padrão ligado em servidor novo; `--block-private no` desliga).
 
 Ele **não altera o firewall do host**. No `init` e no `status` confere se a porta UDP e o forward da interface já estão liberados e só avisa o que falta, com o comando pronto. O forward só é cobrado quando há rede para rotear: redes atrás do servidor, LAN de peer, NAT ou isolamento desligado. Quando está tudo certo, aparece `[ok] Firewall do host: ...`.
 
@@ -245,6 +248,35 @@ Cuidados:
 - Se a `DOCKER-USER` já tem regras próprias, o script não sugere `ACCEPT` geral, que passaria por cima delas. Inclua nela só o que deve passar entre o túnel e os containers.
 - Libere também a porta UDP no firewall do provedor (security group, painel da VPS) e encaminhe no roteador de borda, se houver.
 - Peers acessando serviços do próprio servidor pelo túnel (ping no IP do túnel, SSH, agentes de monitoramento) precisam de regra de entrada na interface, por porta, quando o input do host é `drop`.
+
+## Saída de internet pela VPN
+
+Use quando o cliente deve navegar pelo IP do servidor (por exemplo, uma VPS na nuvem como saída segura em rede pública, com o IP dela liberado nos clientes). Três decisões, todas no script:
+
+```bash
+wg-server-manager -i wg-acesso server set -n eth0
+wg-server-manager -i wg-acesso server set -d 1.1.1.1,9.9.9.9
+wg-server-manager -i wg-acesso peer add NOTE-DANIEL -A full
+```
+
+- `-n eth0`: interface de saída para o masquerade. Veja a sua com `ip route show default`.
+- `-d`: DNS público entregue ao peer. Depois de mudar, reexporte a config de cada peer (`peer show NOME`).
+- `-A full`: o peer manda todo o tráfego (`0.0.0.0/0`) pelo túnel.
+
+**O que o `--block-private` faz.** NAT sozinho não limita destino: um peer `full` alcançaria qualquer rede privada que o servidor enxergue (outros túneis, rede interna do provedor, serviço de metadata `169.254.169.254`). Com `--block-private yes` o script descarta o que entra pelo túnel e vai para `10.0.0.0/8`, `100.64.0.0/10`, `169.254.0.0/16`, `172.16.0.0/12` e `192.168.0.0/16`, **menos** o que você declarou:
+
+| Declarado em | Fica liberado |
+|---|---|
+| rede do túnel (`init -a`) | peers falando entre si, se o isolamento estiver desligado |
+| `-l` (redes atrás do servidor) | essas redes |
+| `-L` de um peer `site` | a LAN desse site |
+| `-d` com IP privado | o servidor de DNS |
+
+Internet pública continua liberada. A regra é regerada sozinha ao incluir, alterar ou remover peer.
+
+**Servidor já existente.** Quem atualiza para a 1.6.0 não muda de comportamento: o estado antigo não tem a opção e vale `no`. O `server set -n` avisa enquanto o NAT estiver ligado sem o bloqueio. Para ligar: `server set --block-private yes`.
+
+**Firewall do host.** O script só gera a tabela dele e não altera o resto. Se o host tem `forward` em `drop` (Docker, ufw, nftables próprio), o tráfego do túnel para a internet precisa ser liberado lá também, com a interface de entrada e a de saída explícitas. Sem isso o handshake fecha e o cliente envia, mas nada volta (veja Solução de problemas). Um `accept` na tabela do script não anula um `drop` de outra tabela no mesmo hook.
 
 ## Arquivos, backup e restauração
 
@@ -373,6 +405,7 @@ Sobe sob demanda pelo systemd (cerca de 25 MB só enquanto aberto), escuta em `1
 - `--pubkey`: o peer gera a própria chave e a privada nunca passa pelo servidor. Use em celular, notebook de terceiro e roteador de cliente.
 - `peer wipe-key` apaga com `shred` a chave privada depois da entrega.
 - NAT de saída desligado e isolamento entre peers ligado por padrão: a VPN não vira saída de internet nem ponte entre clientes sem decisão explícita.
+- Com NAT, `--block-private` (padrão em servidor novo) impede que um peer `full` alcance redes privadas e o metadata do provedor, exceto as redes que você declarou.
 - Porta validada contra outras interfaces e contra qualquer socket UDP já aberto no host.
 - `flock` impede duas alterações simultâneas na mesma interface.
 - `server del` grava backup completo (600) antes de apagar e só remove o estado depois de confirmar que a interface caiu.
@@ -399,6 +432,8 @@ Vulnerabilidade? Siga o [SECURITY.md](SECURITY.md), não abra issue pública.
 | Conflito de LAN | `peer add X -t site -L <LAN de outro peer>` | recusado com mensagem |
 | Remoção | `peer del NOME -y` e reconectar com a config antiga | sem handshake; rota removida |
 | Firewall do host | `wg-server-manager status` | nenhum aviso pendente, ou ação tomada |
+| Bloqueio de privados | de um peer `full`, abrir conexão para um IP privado não declarado; depois `nft list table inet wgm_wg0` | conexão não abre e o contador do `drop` sobe |
+| Declarado continua liberado | do mesmo peer, acessar uma rede passada em `-l` ou `-L` | abre |
 
 ## Solução de problemas
 
@@ -436,6 +471,27 @@ Vulnerabilidade? Siga o [SECURITY.md](SECURITY.md), não abra issue pública.
 - **Causa raiz:** forward bloqueado no host (`FORWARD DROP` do Docker, firewalld ou chain nftables com `policy drop`).
 - **Ação corretiva:** aplique os comandos que o `status` mostra e grave-os no arquivo do firewall.
 - **Prevenção:** rode `status` depois de qualquer mudança no firewall do host ou atualização do Docker.
+
+### Handshake ok, mas o cliente com `-A full` não navega
+
+- **Sintoma:** `latest handshake` recente, o contador de recebido do servidor sobe e o de enviado quase não, e o cliente não abre nada.
+- **Causa raiz:** o forward do host barra o túnel. Um `policy drop` em outra tabela (Docker, ufw, nftables próprio) derruba o que sai da interface do túnel para a saída de internet, e o `accept` da tabela do script não anula o `drop` de outra.
+- **Ação corretiva:** `nft list ruleset | grep -n -i -E "hook forward|policy"` mostra quem barra. Libere só `iifname <iface-do-tunel> oifname <iface-de-saida>` e o retorno `ct state established,related`, no arquivo que carrega essa tabela. Com Docker, as regras vão na cadeia `DOCKER-USER`.
+- **Prevenção:** rode `status` depois de mudar o firewall do host ou atualizar o Docker; mantenha as regras do túnel no mesmo arquivo/script que monta o firewall, para sobreviverem a reboot e a restart do Docker.
+
+### Windows: "PING: falha na transmissão. Falha geral." com o túnel ativo
+
+- **Sintoma:** o app mostra handshake, mas o `ping` falha nem para o IP do servidor e o `ipconfig` mostra o adaptador do túnel sem endereço IPv4.
+- **Causa raiz:** a config do túnel no Windows está sem `Address` em `[Interface]`, então o adaptador não recebe IPv4. Costuma acontecer quando a chave privada do peer não está no servidor (peer criado com `--pubkey` ou depois de `peer wipe-key`): o `peer show` imprime `PrivateKey = <CHAVE_PRIVADA_DO_PEER>` como espaço a preencher, e o túnel acaba montado à mão.
+- **Ação corretiva:** no app, desative o túnel, clique em Editar e deixe `[Interface]` com `Address`, `MTU` e `DNS` como o `peer show` mostrou, **mantendo a `PrivateKey` que já está no app**. Não cole a config inteira por cima.
+- **Prevenção:** confira com `ipconfig` que o adaptador ganhou o IPv4 do peer antes de testar.
+
+### Bloqueio de privados barra um destino que preciso
+
+- **Sintoma:** com `--block-private yes`, um peer não alcança uma rede interna que alcançava antes.
+- **Causa raiz:** a rede não foi declarada, então cai no bloqueio.
+- **Ação corretiva:** declare a rede com `server set -l` (atrás do servidor) ou `peer allowed NOME -L` (atrás de um peer `site`). Se o motivo for outro, `server set --block-private no` desliga.
+- **Prevenção:** declare toda rede privada que os peers devam alcançar; é a mesma declaração que o `-A auto` já usa.
 
 ### DNS não funciona no cliente Linux
 

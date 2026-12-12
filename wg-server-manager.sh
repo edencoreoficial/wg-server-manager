@@ -26,7 +26,7 @@ set -Eeuo pipefail
 umask 077
 shopt -s nullglob
 
-readonly VERSION="1.5.2"
+readonly VERSION="1.6.0"
 readonly PROG=${0##*/}
 WG_DIR=${WG_DIR:-/etc/wireguard}
 IFACE=${WGM_IFACE:-wg0}
@@ -42,7 +42,7 @@ PANEL_PY=${WGM_PANEL_PY:-/usr/local/lib/wgm-panel/wgm-panel.py}
 BACKUP_KEEP=${WGM_BACKUP_KEEP:-10}
 LAST_BACKUP=''
 
-S_KEYS=(S_IFACE S_ADDR S_PORT S_ENDPOINT S_DNS S_MTU S_LANS S_NAT_IF S_ISOLATE S_KEEPALIVE S_CREATED)
+S_KEYS=(S_IFACE S_ADDR S_PORT S_ENDPOINT S_DNS S_MTU S_LANS S_NAT_IF S_ISOLATE S_BLOCK_PRIVATE S_KEEPALIVE S_CREATED)
 P_KEYS=(P_NAME P_TYPE P_IP P_LANS P_CLIENT_ALLOWED P_KEEPALIVE P_CREATED)
 
 # ------------------------------------------------------------------ saida ----
@@ -203,6 +203,7 @@ load_server() {
   require_cmds wg wg-quick ip nft
   [[ -f $SENV ]] || die "Servidor '$IFACE' nao existe. Crie com: $PROG -i $IFACE init"
   load_kv "$SENV" S
+  S_BLOCK_PRIVATE=${S_BLOCK_PRIVATE:-no}   # estado criado antes da 1.6.0 nao tem a chave
   S_NET=$(cidr_norm "$S_ADDR")
   S_IP=${S_ADDR%/*}
 }
@@ -364,8 +365,33 @@ next_free_ip() {
 }
 
 # ---------------------------------------------------------------- render -----
+# Destinos que o bloqueio de privados trata: RFC 1918, CGNAT (100.64/10) e link-local
+# (169.254/16, onde alguns provedores cloud expoem servico de metadata).
+PRIVATE_NETS=(10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16)
+
+touches_private() {  # CIDR -> 0 se cruza alguma rede privada
+  local r
+  for r in "${PRIVATE_NETS[@]}"; do
+    if overlaps "$1" "$r"; then return 0; fi
+  done
+  return 1
+}
+
+# Redes privadas que o bloqueio deixa passar: o que o administrador declarou. Rede do tunel,
+# redes atras do servidor (-l), LANs dos peers site (-L) e DNS privado entregue aos peers.
+fw_exempt_dests() {
+  local all="$S_NET ${S_LANS//,/ }" name d e
+  while read -r name; do all+=" $(peer_get "$name" P_LANS)"; done < <(peer_names)
+  for d in ${S_DNS//,/ }; do all+=" $d/32"; done
+  all=${all//,/ }
+  for e in $all; do
+    if is_cidr "$e" && touches_private "$e"; then echo "$e"; fi
+  done | sort -u
+}
+
 render_fw() {
-  local tmp; tmp=$(mktemp "$FWFILE.XXXXXX")
+  local tmp e plist; tmp=$(mktemp "$FWFILE.XXXXXX")
+  plist=$(IFS=,; echo "${PRIVATE_NETS[*]}"); plist=${plist//,/, }
   {
     printf '# Gerado por %s. Tabela propria: nao altera outras tabelas do host.\n' "$PROG"
     printf 'table inet %s\ndelete table inet %s\n' "$NFT_TABLE" "$NFT_TABLE"
@@ -374,6 +400,12 @@ render_fw() {
     printf '    iifname "%s" ct state invalid counter drop\n' "$IFACE"
     if [[ $S_ISOLATE == yes ]]; then
       printf '    iifname "%s" oifname "%s" counter drop comment "isolamento entre peers"\n' "$IFACE" "$IFACE"
+    fi
+    if [[ $S_BLOCK_PRIVATE == yes ]]; then
+      while read -r e; do
+        if [[ -n $e ]]; then printf '    iifname "%s" ip daddr %s counter accept comment "destino declarado"\n' "$IFACE" "$e"; fi
+      done < <(fw_exempt_dests)
+      printf '    iifname "%s" ip daddr { %s } counter drop comment "bloqueio de destinos privados"\n' "$IFACE" "$plist"
     fi
     printf '  }\n'
     if [[ $S_NAT_IF != none ]]; then
@@ -505,6 +537,12 @@ needs_forward() {
     if [[ -n $(peer_get "$name" P_LANS) ]]; then return 0; fi
   done < <(peer_names)
   return 1
+}
+
+warn_nat_sem_bloqueio() {
+  if [[ $S_NAT_IF != none && $S_BLOCK_PRIVATE != yes ]]; then
+    warn "NAT ligado sem bloqueio de destinos privados: um peer com 0.0.0.0/0 alcanca as redes privadas visiveis a partir deste host. Recomendado: server set --block-private yes"
+  fi
 }
 
 # Imprime "familia tabela chain" das chains base com policy drop no hook pedido, so em
@@ -680,7 +718,7 @@ cmd_install() {
 
 cmd_init() {
   require_cmds wg wg-quick ip nft
-  local addr=10.99.0.1/24 port=51820 endpoint='' dns='' lans='' natif=none isolate=yes mtu=1420 ka=25 pfx
+  local addr=10.99.0.1/24 port=51820 endpoint='' dns='' lans='' natif=none isolate=yes blockpriv=yes mtu=1420 ka=25 pfx
   while (($#)); do
     case $1 in
       -a|--address)   addr=$(argv "$@"); shift 2 ;;
@@ -690,6 +728,7 @@ cmd_init() {
       -l|--lans)      lans=$(argv "$@"); shift 2 ;;
       -n|--nat-if)    natif=$(argv "$@"); shift 2 ;;
       --no-isolate)   isolate=no; shift ;;
+      --block-private) blockpriv=$(argv "$@"); [[ $blockpriv == yes || $blockpriv == no ]] || die "--block-private aceita yes ou no."; shift 2 ;;
       -m|--mtu)       mtu=$(argv "$@"); shift 2 ;;
       -k|--keepalive) ka=$(argv "$@"); shift 2 ;;
       *) die "Opcao desconhecida para init: $1" ;;
@@ -741,7 +780,7 @@ cmd_init() {
   # shellcheck disable=SC2034  # gravadas por referencia indireta em save_kv
   S_IFACE=$IFACE S_ADDR=$addr S_PORT=$port S_ENDPOINT=$endpoint S_DNS=$dns S_MTU=$mtu
   # shellcheck disable=SC2034
-  S_LANS=$lans S_NAT_IF=$natif S_ISOLATE=$isolate S_KEEPALIVE=$ka S_CREATED=$(date '+%F %T')
+  S_LANS=$lans S_NAT_IF=$natif S_ISOLATE=$isolate S_BLOCK_PRIVATE=$blockpriv S_KEEPALIVE=$ka S_CREATED=$(date '+%F %T')
   save_kv "$SENV" "${S_KEYS[@]}"
   render_fw
   render_conf
@@ -755,7 +794,9 @@ cmd_init() {
   check_host_fw
   ok "Servidor $IFACE criado."
   printf '    Tunel: %s | Porta: %s/udp | Endpoint: %s\n' "$S_ADDR" "$S_PORT" "$S_ENDPOINT"
-  printf '    NAT: %s | Isolamento: %s | Chave publica: %s\n' "$S_NAT_IF" "$S_ISOLATE" "$(<"$STATE/server.pub")"
+  printf '    NAT: %s | Isolamento: %s | Bloqueio de privados: %s\n' "$S_NAT_IF" "$S_ISOLATE" "$S_BLOCK_PRIVATE"
+  printf '    Chave publica: %s\n' "$(<"$STATE/server.pub")"
+  warn_nat_sem_bloqueio
   printf '    Proximo passo: %s -i %s peer add NOME\n' "$PROG" "$IFACE"
 }
 
@@ -810,6 +851,7 @@ cmd_peer_add() {
     secure_rm "$d"/*; rm -rf "$d"
     die "Peer '$name' revertido."
   fi
+  render_fw
   apply_live
   ok "Peer '$name' criado: $ip ($type)."
   echo
@@ -826,6 +868,7 @@ cmd_peer_del() {
   secure_rm "$P_DIR"/*
   rm -rf "$P_DIR"
   render_conf
+  render_fw
   apply_live
   ok "Peer '$name' removido; chaves apagadas."
 }
@@ -922,6 +965,7 @@ cmd_peer_allowed() {
     printf '%s\n' "$old_env" >"$P_DIR/peer.env"
     die "Alteracao revertida."
   fi
+  render_fw
   apply_live
   ok "Peer '$name' atualizado."
   printf '    No servidor (AllowedIPs): %s\n    No peer (AllowedIPs):     %s\n' "$srv_side" "$cli_side"
@@ -948,17 +992,19 @@ cmd_server_set() {
                       if [[ $v != none ]] && ! ip link show dev "$v" >/dev/null 2>&1; then die "Interface '$v' nao existe."; fi
                       S_NAT_IF=$v ;;
       --isolate)      v=$(argv "$@"); [[ $v == yes || $v == no ]] || die "--isolate aceita yes ou no."; S_ISOLATE=$v ;;
+      --block-private) v=$(argv "$@"); [[ $v == yes || $v == no ]] || die "--block-private aceita yes ou no."; S_BLOCK_PRIVATE=$v ;;
       -k|--keepalive) v=$(argv "$@"); [[ $v =~ ^[0-9]{1,5}$ ]] || die "Keepalive invalido."; S_KEEPALIVE=$v ;;
       *) die "Opcao desconhecida para server set: $1" ;;
     esac
     changed=1; shift 2
   done
-  ((changed)) || die "Nada a alterar. Opcoes: -e -d -l -n --isolate -k"
+  ((changed)) || die "Nada a alterar. Opcoes: -e -d -l -n --isolate --block-private -k"
   save_kv "$SENV" "${S_KEYS[@]}"
   render_fw
   render_conf
   apply_live
   ok "Servidor $IFACE atualizado."
+  warn_nat_sem_bloqueio
   if ((reexport)); then
     warn "Endpoint, DNS ou redes do servidor mudaram: reexporte a config dos peers (peer show NOME)."
   fi
@@ -1256,8 +1302,8 @@ cmd_update() {
 
 cmd_status() {
   load_server
-  printf '%sInterface %s%s | rede %s | endpoint %s | NAT %s | isolamento %s\n' \
-    "$C_D" "$IFACE" "$C_0" "$S_NET" "$S_ENDPOINT" "$S_NAT_IF" "$S_ISOLATE"
+  printf '%sInterface %s%s | rede %s | endpoint %s | NAT %s | isolamento %s | bloqueio de privados %s\n' \
+    "$C_D" "$IFACE" "$C_0" "$S_NET" "$S_ENDPOINT" "$S_NAT_IF" "$S_ISOLATE" "$S_BLOCK_PRIVATE"
   printf 'Redes do servidor: %s\n' "${S_LANS:-nenhuma}"
   printf 'Chave publica: %s\n' "$(<"$STATE/server.pub")"
   if has_systemd; then printf 'Servico wg-quick@%s: %s\n' "$IFACE" "$(systemctl is-active "wg-quick@$IFACE" 2>/dev/null || true)"; fi
@@ -1293,8 +1339,8 @@ cmd_json() {
   printf '"address":%s,"network":%s,"port":%s,"endpoint":%s,"dns":%s,"lans":%s,' \
     "$(json_str "$S_ADDR")" "$(json_str "$S_NET")" "$S_PORT" "$(json_str "$S_ENDPOINT")" \
     "$(json_str "$S_DNS")" "$(json_str "$S_LANS")"
-  printf '"nat_if":%s,"isolate":%s,"keepalive":%s,"mtu":%s,"created":%s,"public_key":%s,"up":%s,"service":%s},"peers":[' \
-    "$(json_str "$S_NAT_IF")" "$(json_str "$S_ISOLATE")" "$S_KEEPALIVE" "$S_MTU" \
+  printf '"nat_if":%s,"isolate":%s,"block_private":%s,"keepalive":%s,"mtu":%s,"created":%s,"public_key":%s,"up":%s,"service":%s},"peers":[' \
+    "$(json_str "$S_NAT_IF")" "$(json_str "$S_ISOLATE")" "$(json_str "$S_BLOCK_PRIVATE")" "$S_KEEPALIVE" "$S_MTU" \
     "$(json_str "$S_CREATED")" "$(json_str "$(<"$STATE/server.pub")")" "$up" "$(json_str "$svc")"
   while read -r name; do
     load_peer "$name"
@@ -1329,7 +1375,7 @@ pick_peer() {
   printf -v "$1" '%s' "$a"
 }
 menu_init() {
-  local addr port ep dns lans nat iso args=()
+  local addr port ep dns lans nat iso bp args=()
   ask addr "IP/mascara do servidor no tunel" "10.99.0.1/24"
   ask port "Porta UDP" "51820"
   ask ep   "Endpoint publico que os peers usam (IP ou DDNS)" "$(detect_ip)"
@@ -1337,10 +1383,12 @@ menu_init() {
   ask lans "Redes atras do servidor que os peers acessam (vazio = nenhuma)" ""
   ask nat  "Interface para NAT de internet (none = sem NAT; saida padrao: $(default_if))" "none"
   ask iso  "Isolar peers entre si? (s/n)" "s"
+  ask bp   "Bloquear destinos privados, exceto as redes declaradas? (s/n)" "s"
   args=(-a "$addr" -p "$port" -e "$ep" -n "$nat")
   [[ -n $dns ]]  && args+=(-d "$dns")
   [[ -n $lans ]] && args+=(-l "$lans")
   [[ $iso =~ ^[nN] ]] && args+=(--no-isolate)
+  if [[ $bp =~ ^[nN] ]]; then args+=(--block-private no); fi
   cmd_init "${args[@]}"
 }
 menu_peer_add() {
@@ -1392,14 +1440,15 @@ menu_peer_del() {
 }
 menu_server() {
   load_server
-  local ep dns lans nat iso ka
+  local ep dns lans nat iso bp ka
   ask ep   "Endpoint" "$S_ENDPOINT"
   ask dns  "DNS para peers client (none = nenhum)" "${S_DNS:-none}"
   ask lans "Redes atras do servidor (none = nenhuma)" "${S_LANS:-none}"
   ask nat  "Interface de NAT (none = sem NAT)" "$S_NAT_IF"
   ask iso  "Isolar peers (yes/no)" "$S_ISOLATE"
+  ask bp   "Bloquear destinos privados, exceto as redes declaradas (yes/no)" "$S_BLOCK_PRIVATE"
   ask ka   "Keepalive padrao para novos peers (s)" "$S_KEEPALIVE"
-  cmd_server_set -e "$ep" -d "$dns" -l "$lans" -n "$nat" --isolate "$iso" -k "$ka"
+  cmd_server_set -e "$ep" -d "$dns" -l "$lans" -n "$nat" --isolate "$iso" --block-private "$bp" -k "$ka"
 }
 run() { ( "$@" ) || warn "Operacao nao concluida."; }
 menu() {
@@ -1449,7 +1498,7 @@ Uso: $PROG [-i IFACE] [comando]        (sem comando abre o menu)
 
   install                              instala wireguard-tools, nftables, qrencode, minisign
   init  [-a 10.99.0.1/24] [-p 51820] [-e host[:porta]] [-d dns] [-l redes]
-        [-n iface_nat|none] [--no-isolate] [-m 1420] [-k 25]
+        [-n iface_nat|none] [--no-isolate] [--block-private yes|no] [-m 1420] [-k 25]
   peer add NOME [-t client|site] [-I ip] [-L redes_atras_do_peer]
                 [-A auto|full|redes] [-k keepalive] [--pubkey CHAVE] [--no-psk]
   peer allowed NOME [-I ip] [-L redes|none] [-A auto|full|redes]
@@ -1458,7 +1507,7 @@ Uso: $PROG [-i IFACE] [comando]        (sem comando abre o menu)
   peer wipe-key NOME                   apaga a chave privada do peer no servidor
   peer del NOME [-y]
   server set [-e endpoint] [-d dns|none] [-l redes|none] [-n iface|none]
-             [--isolate yes|no] [-k keepalive]
+             [--isolate yes|no] [--block-private yes|no] [-k keepalive]
   server del [-y]                      remove o servidor e os peers (backup antes)
   backup [list]                        backup do estado, script e painel em wgm-backups/
   update [--check|--status] [--version vX.Y.Z] [-y]
@@ -1468,11 +1517,15 @@ Uso: $PROG [-i IFACE] [comando]        (sem comando abre o menu)
   -L  AllowedIPs no SERVIDOR: redes que ficam atras do peer (LAN do site).
   -A  AllowedIPs no PEER: o que ele manda pelo tunel. auto = rede do tunel +
       redes do servidor; full = 0.0.0.0/0.
+  --block-private  descarta o que entra pelo tunel e vai para redes privadas
+      (10/8, 100.64/10, 169.254/16, 172.16/12, 192.168/16), exceto o que voce declarou:
+      rede do tunel, -l, -L dos peers e DNS privado. Padrao no init: yes.
 
 Exemplos:
   $PROG init -e vpn.exemplo.com.br -l 172.16.10.0/24
   $PROG peer add FILIAL-SC -t site -L 10.30.0.0/24
   $PROG peer add NOTE-DANIEL -A full
+  $PROG server set -n eth0 -d 1.1.1.1,9.9.9.9 --block-private yes
   $PROG peer show FILIAL-SC --mikrotik
 EOF
 }
