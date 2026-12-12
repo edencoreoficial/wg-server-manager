@@ -2,6 +2,23 @@
 
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.6.0] - 2026-12-11
+
+### Adicionado
+- `--block-private yes|no` em `init` e `server set`: descarta o que entra pelo túnel e vai para redes privadas (10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16), exceto o que o administrador declarou: rede do túnel, `-l` do servidor, `-L` dos peers `site` e DNS privado entregue aos peers. O `169.254.0.0/16` cobre o serviço de metadata de provedores cloud. A regra fica no `fw.nft` da própria interface e volta sozinha no boot.
+- `server set -n` e `init -n` avisam quando o NAT está ligado sem o bloqueio (um peer `full` alcançaria as redes privadas visíveis a partir do host).
+- `status` mostra o estado do bloqueio e o `json` ganha `server.block_private`.
+- Painel 1.2.0: seletor "Bloquear destinos privados" ao criar e ao editar o servidor, e cartão com o valor atual. O POST só envia a opção se o campo veio no formulário, então uma página antiga em cache não muda o estado sem querer.
+- `tests/test_bloqueio_privados.sh` (roda no CI): cliente, gateway com o script de verdade e uma "internet" em namespaces de rede, com tráfego real pelo nftables do kernel. Confere internet liberada, rede declarada liberada, 10/8, 172.16/12, 192.168/16 e 169.254/16 barrados, liberação e remoção por `peer add/del`, e liga/desliga por `server set`.
+- `tests/test_painel_servidor.py` (roda no CI): campo, valores e argumentos enviados pelos dois formulários do painel.
+
+### Alterado
+- **Servidor novo nasce com o bloqueio ligado** (`--block-private no` desliga). Servidores criados antes da 1.6.0 não mudam de comportamento ao atualizar: sem a chave no estado, vale `no`.
+- As ações de peer (`peer add`, `peer allowed`, `peer del`) passam a regerar o firewall, porque as LANs dos peers entram na lista de destinos declarados.
+
+### Documentação
+- README: seção "Saída de internet pela VPN" e dois casos em Solução de problemas (handshake ok sem tráfego por firewall do host, e adaptador do Windows sem IPv4).
+
 ## [1.5.2] - 2026-12-11
 
 ### Corrigido

@@ -18,12 +18,14 @@ jobs:
         run: bash -n wg-server-manager.sh
 
       - name: ShellCheck
-        run: shellcheck -S warning wg-server-manager.sh tools/release.sh
+        run: shellcheck -S warning wg-server-manager.sh tools/release.sh tests/test_bloqueio_privados.sh
 
       - name: Painel compila
         run: python3 -m py_compile panel/wgm-panel.py
       - name: Painel, tela Sistema
         run: python3 tests/test_painel_sistema.py
+      - name: Painel, tela Servidor (bloqueio de privados)
+        run: python3 tests/test_painel_servidor.py
 
       - name: Sem travessao no texto
         run: |
@@ -67,6 +69,16 @@ jobs:
           # json valido e sem segredos
           $S -i wgci json | python3 -m json.tool > /dev/null
           if $S -i wgci json | grep -qiE 'privatekey|presharedkey'; then echo "ERRO: segredo no json"; exit 1; fi
+          # bloqueio de destinos privados: servidor novo nasce ligado, valor invalido e recusado, json expoe o campo
+          bp() { $S -i wgci json | python3 -c 'import json,sys; print(json.load(sys.stdin)["server"]["block_private"])'; }
+          test "$(bp)" = yes
+          sudo grep -q 'bloqueio de destinos privados' "$WG_DIR/wgm/wgci/fw.nft"
+          deve_falhar $S -i wgci server set --block-private talvez
+          $S -i wgci server set --block-private no
+          test "$(bp)" = no
+          if sudo grep -q 'bloqueio de destinos privados' "$WG_DIR/wgm/wgci/fw.nft"; then echo "ERRO: regra ficou com bloqueio desligado"; exit 1; fi
+          $S -i wgci server set --block-private yes
+          test "$(bp)" = yes
           # server del: confirmacao errada cancela; -y remove, guarda backup e libera a porta
           echo errado | $S -i wgci4 server del
           sudo test -f "$WG_DIR/wgm/wgci4/server.env"
@@ -139,3 +151,6 @@ jobs:
           deve_falhar sudo -E env WGM_UPDATE_API="file://$L/nao-existe.json" "$M" update -y
           test "$(sudo -E "$M" update --state)" = erro
           sudo -E "$M" update --status 2>&1 | grep -q 'tentativa de atualizar falhou'
+
+      - name: Bloqueio de destinos privados (trafego real em namespaces de rede)
+        run: sudo -E bash tests/test_bloqueio_privados.sh

@@ -83,7 +83,7 @@ O tráfego do container para o IP do host passa pela chain `input` do host, não
 | Novo peer | Nome, tipo (client ou site), redes atrás do peer, o que o peer manda pelo túnel, IP opcional, chave pública opcional, PSK |
 | Peer | Detalhes, AllowedIPs dos dois lados, baixar `.conf` ou `.rsc`, QR code, alterar allowed address, apagar chave privada, remover |
 | Sistema | Versão instalada, resultado da última atualização, verificar e instalar a release assinada, fazer backup e listar os backups (sem download) |
-| Servidor | Criar o servidor, alterar endpoint, DNS, redes, NAT e isolamento, regerar e aplicar, diagnóstico (inclui avisos de firewall do host), remover o servidor com confirmação digitada e backup automático |
+| Servidor | Criar o servidor, alterar endpoint, DNS, redes, NAT, isolamento e bloqueio de destinos privados, regerar e aplicar, diagnóstico (inclui avisos de firewall do host), remover o servidor com confirmação digitada e backup automático |
 
 Configuração com chave privada fica recolhida e só aparece por clique.
 
